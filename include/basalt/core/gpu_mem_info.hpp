@@ -4,21 +4,17 @@
 #pragma once
 
 #include "basalt/core/device_copy.hpp"
-#include "basalt/platform/memory.hpp"
-#ifdef _WIN32
 #include "basalt/platform/dynlib.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
-#endif
 
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
-#include <cstddef>
-#ifdef _WIN32
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
-#endif
 
 namespace basalt::core {
 
@@ -33,7 +29,6 @@ inline bool current_device_integrated() {
     return integrated != 0;
 }
 
-#ifdef _WIN32
 namespace detail {
 
 /// The free memory of one card as the management library reports it, for the Windows driver model that the CUDA
@@ -95,7 +90,6 @@ private:
 };
 
 }  // namespace detail
-#endif
 
 /// cudaMemGetInfo, with two corrections for the drivers that misreport free memory.
 ///
@@ -114,8 +108,7 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
         *free_bytes = std::min(*total_bytes, std::max<size_t>(*free_bytes, (size_t) basalt::platform::available_memory()));
         return e;
     }
-#ifdef _WIN32
-    if (basalt::platform::gpu_memory_pages()) {
+    if (basalt::platform::gpu_free_memory_is_budget()) {
         static detail::NvmlFreeMemory nvml;
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess) {
@@ -125,7 +118,6 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
             }
         }
     }
-#endif
     return e;
 }
 

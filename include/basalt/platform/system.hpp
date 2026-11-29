@@ -37,6 +37,10 @@ bool keep_full_speed();
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();
 
+/// Whether the GPU runtime reports a discrete card's free memory from a budget the driver model gives the process
+/// (native Windows), so the management library's figure for the card is worth reading too.
+bool gpu_free_memory_is_budget();
+
 /// Puts the three standard streams in binary mode where the C runtime defaults them to text, which would turn each
 /// "\n" the serve protocol writes into "\r\n" and fold a "\r\n" in a request to "\n". For a process whose standard
 /// streams are pipes carrying bytes; a console wants its text mode. Nothing to do where text and binary are the same.
