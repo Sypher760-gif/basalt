@@ -99,10 +99,9 @@ private:
 
 /// cudaMemGetInfo, with two corrections for the drivers that misreport free memory.
 ///
-/// An integrated GPU's memory is the machine's. Its driver (a GB10) reports MemFree as free, so the page cache counts as
-/// used: right after a large download or file read it reported 8 GiB free of 122 GiB while 120 GiB were available, and
-/// every plan refused. Its allocations take page cache back on demand (40 GiB allocated and written with 8 GiB "free"
-/// succeeded, the cache shrinking under it), so MemAvailable is what a plan can spend.
+/// An integrated GPU's memory is the machine's. Its driver reports MemFree as free, so the page cache counts as
+/// used: right after a large download or file read it reports little free while most of the memory is available, and
+/// every plan refuses. Its allocations take page cache back on demand, so MemAvailable is what a plan can spend.
 ///
 /// A discrete card under Windows WDDM reports its memory budget shrunk by the shared-memory fallback the driver
 /// reserves, so cudaMemGetInfo's free is well under what the card can actually hold; the management library reports
