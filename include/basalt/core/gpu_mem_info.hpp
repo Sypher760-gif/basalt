@@ -4,21 +4,17 @@
 #pragma once
 
 #include "basalt/core/device_copy.hpp"
-#include "basalt/platform/memory.hpp"
-#ifdef _WIN32
 #include "basalt/platform/dynlib.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
-#endif
 
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
-#include <cstddef>
-#ifdef _WIN32
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
-#endif
 
 namespace basalt::core {
 
@@ -33,7 +29,6 @@ inline bool current_device_integrated() {
     return integrated != 0;
 }
 
-#ifdef _WIN32
 namespace detail {
 
 /// The free memory of one card as the management library reports it, for the Windows driver model that the CUDA
@@ -95,14 +90,12 @@ private:
 };
 
 }  // namespace detail
-#endif
 
 /// cudaMemGetInfo, with two corrections for the drivers that misreport free memory.
 ///
-/// An integrated GPU's memory is the machine's. Its driver (a GB10) reports MemFree as free, so the page cache counts as
-/// used: right after a large download or file read it reported 8 GiB free of 122 GiB while 120 GiB were available, and
-/// every plan refused. Its allocations take page cache back on demand (40 GiB allocated and written with 8 GiB "free"
-/// succeeded, the cache shrinking under it), so MemAvailable is what a plan can spend.
+/// An integrated GPU's memory is the machine's. Its driver reports MemFree as free, so the page cache counts as
+/// used: right after a large download or file read it reports little free while most of the memory is available, and
+/// every plan refuses. Its allocations take page cache back on demand, so MemAvailable is what a plan can spend.
 ///
 /// A discrete card under Windows WDDM reports its memory budget shrunk by the shared-memory fallback the driver
 /// reserves, so cudaMemGetInfo's free is well under what the card can actually hold; the management library reports
@@ -115,8 +108,7 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
         *free_bytes = std::min(*total_bytes, std::max<size_t>(*free_bytes, (size_t) basalt::platform::available_memory()));
         return e;
     }
-#ifdef _WIN32
-    if (basalt::platform::gpu_memory_pages()) {
+    if (basalt::platform::gpu_free_memory_is_budget()) {
         static detail::NvmlFreeMemory nvml;
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess) {
@@ -126,7 +118,6 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
             }
         }
     }
-#endif
     return e;
 }
 

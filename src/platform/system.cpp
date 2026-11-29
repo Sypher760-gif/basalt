@@ -95,6 +95,8 @@ bool keep_full_speed() {
 
 bool gpu_memory_pages() { return true; }
 
+bool gpu_free_memory_is_budget() { return true; }
+
 bool stderr_is_terminal() {
     if (!_isatty(_fileno(stderr))) return false;
     const HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
@@ -162,6 +164,8 @@ bool keep_full_speed() { return true; }   // the scheduler does not slow a proce
 
 // WSL2 reaches the GPU through the Windows driver, which pages
 bool gpu_memory_pages() { return host_os_name() == "WSL2"; }
+
+bool gpu_free_memory_is_budget() { return false; }   // WSL2 too: the runtime's figure is kept there
 
 bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 

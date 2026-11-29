@@ -67,6 +67,7 @@ int main() {
 
     const std::string os = host_os_name();
     check(gpu_memory_pages() == (os == "Windows" || os == "WSL2"), "gpu_memory_pages: only the Windows driver pages");
+    check(gpu_free_memory_is_budget() == (os == "Windows"), "gpu_free_memory_is_budget: only native Windows");
     const DynLib nvml = DynLib::open_nvml();
     if (nvml) {
         check(nvml.sym<void*>("nvmlInit_v2") != nullptr, "the management library, when present, exports nvmlInit_v2");
