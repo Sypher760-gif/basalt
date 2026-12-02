@@ -250,12 +250,13 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
     return {};
 }
 
-model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, const float* en, void* stream) {
+model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, const float* en, void* stream,
+                                    const void* full_q8_host, int head_hadamard_block) {
     head = head_q8;
     embedding = emb;
     embed_norm = en;
     if (df2) {
-        model::Result r = df2->finish(head_q8, emb, en, target_eps, stream);
+        model::Result r = df2->finish(head_q8, emb, en, target_eps, stream, full_q8_host, head_hadamard_block);
         bytes_ = df2->bytes();
         return r;
     }
@@ -907,7 +908,7 @@ bool DsparkHook::stage_tail_graph(int i0, int n_end, void* stream) {
 }
 
 model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* stream, const DsDrawMeta* draw) {
-    if (df2_) return df2_->draft_begin(anchor, pos, n, stream);
+    if (df2_) return df2_->draft_begin(anchor, pos, n, stream, draw);
     if (!w_) return {model::Status::NotImplemented, "inkling2: the pack has no drafter"};
     pending_ = 0;
     drawn_active_ = false;
@@ -1045,6 +1046,20 @@ model::Result DsparkHook::draft_end(int32_t* ids, float* conf, int max_n, int& n
     }
     return {};
 }
+
+int DsparkHook::drawn_prefix(const int32_t* drafts, int n) const {
+    if (df2_) return df2_->drawn_prefix(drafts, n);
+    if (!drawn_active_ || n <= 0 || drawn_n_ <= 0 || !ids_h_) return 0;
+    const int lim = std::min(n, drawn_n_);
+    int k = 0;
+    while (k < lim && ids_h_[k] == drafts[k]) ++k;
+    return k;
+}
+
+int DsparkHook::q_max() const { return df2_ ? kDf2TopK : kDsQMax; }
+const int32_t* DsparkHook::ids_dev() const { return df2_ ? df2_->ids_dev() : ids_d_; }
+const int32_t* DsparkHook::q_ids_dev() const { return df2_ ? df2_->q_ids_dev() : q_ids_d_; }
+const float* DsparkHook::q_p_dev() const { return df2_ ? df2_->q_p_dev() : q_p_d_; }
 
 size_t DsparkHook::running_bytes() const {
     if (df2_) return df2_->running_bytes();

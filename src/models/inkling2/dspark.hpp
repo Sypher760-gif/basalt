@@ -82,8 +82,10 @@ public:
     ~DsparkWeights();
     /// After the start's reads have landed: the recurrence's projection split, the head folds made from the target's
     /// Q8_0 head (`head`, n_vocab rows), and the target's embedding (BF16 rows, device-readable) and embedding norm noted.
-    model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, void* stream);
+    model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, void* stream,
+                         const void* full_q8_host = nullptr, int head_hadamard_block = 0);
     void set_head_nvfp4(const void* head_fp4, const float* scale, int64_t fp4_rows, const uint16_t* tail, int hadamard = 0) {
+        if (df2) return;
         head = head_fp4;
         head_fp4_scale = scale;
         head_fp4_rows = fp4_rows;
@@ -203,18 +205,13 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream, const DsDrawMeta* draw = nullptr);
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const model::ModelSession::DraftNeed& need, void* stream);
     /// Longest prefix [0..k) of `drafts[0..n)` that matches the last completed stochastic draft block.
-    int drawn_prefix(const int32_t* drafts, int n) const {
-        if (!drawn_active_ || n <= 0 || drawn_n_ <= 0 || !ids_h_) return 0;
-        const int lim = std::min(n, drawn_n_);
-        int k = 0;
-        while (k < lim && ids_h_[k] == drafts[k]) ++k;
-        return k;
-    }
+    int drawn_prefix(const int32_t* drafts, int n) const;
     /// Whether the last completed solo draft block was drawn stochastically and matches `drafts[0..n)`.
     bool drawn_ready(const int32_t* drafts, int n) const { return n > 0 && drawn_prefix(drafts, n) == n; }
-    const int32_t* ids_dev() const { return ids_d_; }
-    const int32_t* q_ids_dev() const { return q_ids_d_; }
-    const float* q_p_dev() const { return q_p_d_; }
+    int q_max() const;
+    const int32_t* ids_dev() const;
+    const int32_t* q_ids_dev() const;
+    const float* q_p_dev() const;
     /// Conversations: the sliding-window layers' rings and the Markov feature ring are running state, the full layers' cells go with the target's.
     size_t running_bytes() const;
     void running_state(int64_t pos, bool save, core::RunningState& st) const;

@@ -318,6 +318,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             keep.push_back((int32_t) val);
             prev = val;
         }
+        if (pack_.dflash2.present) {
+            for (int32_t extra : {126162, 144361})
+                if (extra >= 0 && (uint64_t) extra < n_vocab && !std::binary_search(keep.begin(), keep.end(), extra))
+                    keep.insert(std::lower_bound(keep.begin(), keep.end(), extra), extra);
+        }
         if (keep.empty() || (uint64_t) keep.size() >= n_vocab)
             return fail("BASALT_HEAD_TRIM: keep list must contain between 1 and n_vocab-1 ids");
         head_rows_ = (int64_t) keep.size();
@@ -1101,6 +1106,13 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         }
         cudaSetDevice(device_);
     }
+    if (dspark_ && dspark_->df2) {
+        // Build DFlash 2's NVFP4 head (and H_128 basis) BEFORE head_trimmed() compacts head_q8_host_ in place.
+        const void* full_host = head_q8_host_.empty() ? nullptr : head_q8_host_.data();
+        const void* q8_gpu = (head_nvfp4_ || head_trimmed()) ? nullptr : head_;
+        if (model::Result r = dspark_->finish(q8_gpu, embd_dev_, embed_norm_, nullptr, full_host, head_hadamard_); !r.ok())
+            return r;
+    }
     if (head_trimmed()) {
         const size_t q8_row = (size_t) pack_.geo.n_embd / 32 * 34;
         uint8_t* dst = head_q8_host_.data();
@@ -1162,7 +1174,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             basalt::core::device_copy(head_tail_, tail_bf16.data(), tail_bf16.size() * 2, cudaMemcpyHostToDevice);
         }
         std::vector<uint8_t>().swap(head_q8_host_);
-        if (dspark_) {
+        if (dspark_ && !dspark_->df2) {
             if (model::Result r = dspark_->finish(tmp, embd_dev_, embed_norm_, nullptr); !r.ok()) {
                 cudaFree(tmp);
                 return r;
@@ -1184,7 +1196,14 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         const int64_t V = head_rows_, E = pack_.geo.n_embd;
         const size_t q8_row = (size_t) (E / 32 * 34);
         const size_t head_b = (size_t) V * q8_row;
-        if (head_trimmed()) {
+        if (dspark_ && dspark_->df2) {
+        // Build DFlash 2's NVFP4 head (and H_128 basis) BEFORE head_trimmed() compacts head_q8_host_ in place.
+        const void* full_host = head_q8_host_.empty() ? nullptr : head_q8_host_.data();
+        const void* q8_gpu = (head_nvfp4_ || head_trimmed()) ? nullptr : head_;
+        if (model::Result r = dspark_->finish(q8_gpu, embd_dev_, embed_norm_, nullptr, full_host, head_hadamard_); !r.ok())
+            return r;
+    }
+    if (head_trimmed()) {
             cudaSetDevice(device_);
             basalt::core::device_copy(head_, head_q8_host_.data(), head_b, cudaMemcpyHostToDevice);
             std::vector<uint8_t>().swap(head_q8_host_);
@@ -1194,7 +1213,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                               (long long) V, pack_.geo.n_vocab, 100.0 * (1.0 - (double) V / (double) pack_.geo.n_vocab),
                               trim_mib, full_mib);
         }
-        if (dspark_)   // DSPARK HOOK: the drafter's head folds, once the reads have landed
+        if (dspark_ && !dspark_->df2)   // DSPARK HOOK: the drafter's head folds, once the reads have landed
             if (model::Result r = dspark_->finish(head_, embd_dev_, embed_norm_, nullptr); !r.ok()) return r;
         {   // Repack lm_head from Q8_0 blocks to aligned q8_planes in-place (zero extra persistent VRAM).
             cudaSetDevice(device_);

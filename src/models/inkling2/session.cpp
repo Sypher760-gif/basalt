@@ -2444,7 +2444,7 @@ private:
             sampling_.drafts = dspark_.ids_dev();
             sampling_.q_ids = dspark_.q_ids_dev();
             sampling_.q_p = dspark_.q_p_dev();
-            sampling_.q_n = kDsQMax;
+            sampling_.q_n = dspark_.q_max();
             sampling_.n_drawn = drawn_n;
         }
         return true;

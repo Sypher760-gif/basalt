@@ -46,7 +46,8 @@ struct Dflash2Layer {
 class Dflash2Weights {
 public:
     ~Dflash2Weights();
-    model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, float target_eps, void* stream);
+    model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, float target_eps, void* stream,
+                         const void* full_q8_host = nullptr, int head_hadamard_block = 0);
     uint64_t bytes() const { return bytes_; }
 
     Dflash2Geometry geo;
@@ -59,6 +60,7 @@ public:
     uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;
     void* head_fp4 = nullptr;            ///< the drafter's NVFP4 head planes [head_rows][2304], rows past head_cols zero
     float* head_fp4_scale = nullptr;
+    int head_hadamard = 0;               ///< Walsh-Hadamard block size applied to head_fp4 / draft rows (0, 16..128)
     int64_t head_rows = 0;               ///< head_cols rounded up to whole 128-row tiles
     int head_cols = 0;                   ///< the head's scored columns: n_vocab, or the shortlist's size (--draft-vocab)
     int32_t* head_map = nullptr;         ///< with a shortlist: column -> token id [head_cols] (device), else null
@@ -126,8 +128,18 @@ public:
     void commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::mmq::Context& mmq,
                        const DsparkHook::PromptScratch& s, void* stream);
     void note(int64_t pos0, int rows);
-    model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream);
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream, const DsDrawMeta* draw = nullptr);
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream);
+    int drawn_prefix(const int32_t* drafts, int n) const {
+        if (!drawn_active_ || n <= 0 || drawn_n_ <= 0 || !ids_h_) return 0;
+        const int lim = std::min(n, drawn_n_);
+        int k = 0;
+        while (k < lim && ids_h_[k] == drafts[k]) ++k;
+        return k;
+    }
+    const int32_t* ids_dev() const { return ids_d_; }
+    const int32_t* q_ids_dev() const { return q_ids_d_; }
+    const float* q_p_dev() const { return q_p_d_; }
 
     static constexpr size_t kRunHeadBytes = 2 * sizeof(int64_t);
     size_t running_bytes() const;
@@ -171,6 +183,11 @@ private:
     int32_t *meta_h_ = nullptr, *meta_d_ = nullptr;
     int32_t *ids_h_ = nullptr, *ids_d_ = nullptr;
     float *conf_h_ = nullptr, *conf_d_ = nullptr;
+    DsDrawMeta *draw_meta_h_ = nullptr, *draw_meta_d_ = nullptr;
+    int32_t* q_ids_d_ = nullptr;
+    float* q_p_d_ = nullptr;
+    bool drawn_active_ = false;
+    int drawn_n_ = 0;
     cudaGraphExec_t g_stage_[kDf2MaxLayers] = {};
     cudaGraphExec_t g_head_[kDf2Block] = {};
     bool graphs_ = true;

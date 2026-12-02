@@ -56,6 +56,10 @@ void from_q8_hadamard(const void* q8_blocks, int64_t rows, int64_t K, int hadama
 /// Used to rotate the BF16 LM-head tail rows into the same Hadamard basis as the NVFP4 LM-head body.
 void hadamard_bf16_rows(uint16_t* data, int64_t rows, int64_t K, int hadamard, void* stream);
 
+/// In-place normalized block-wise Walsh-Hadamard transform (size `hadamard` in {0, 16, 32, 64, 128}) on FP32 rows [rows][K].
+/// Used to rotate DFlash 2 draft activations into the H_128 basis matching a Hadamard-quantized NVFP4 draft head.
+void hadamard_f32_rows(float* data, int64_t rows, int64_t K, int hadamard, void* stream);
+
 /// The same from an E4M3 matrix (codes [rows][K]) with an FP32 scale per row (row_scales, device), for the MTP drafter's
 /// head, whose products only shape drafts.
 void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K, void* planes, float* scale, void* stream);

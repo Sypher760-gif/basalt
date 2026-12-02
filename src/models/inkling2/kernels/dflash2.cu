@@ -4,6 +4,7 @@
 
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
+#include "../../../kernels/cuda/philox.cuh"
 #include "basalt/models/inkling2/kernels.hpp"
 
 #include <cuda_bf16.h>
@@ -754,13 +755,20 @@ __global__ void __launch_bounds__(512) select_kernel(const int32_t* meta, int me
                                                      int32_t* ids_out, int ids_stride, float* conf_out, int conf_stride,
                                                      const int32_t* __restrict__ col_of,
                                                      const uint16_t* __restrict__ pred_all,
-                                                     const uint16_t* __restrict__ succ_all) {
+                                                     const uint16_t* __restrict__ succ_all,
+                                                     const DsDrawMeta* __restrict__ draw_meta,
+                                                     int32_t* __restrict__ q_ids,
+                                                     float* __restrict__ q_p) {
     __shared__ __align__(16) float pg[kDf2Rank];
     __shared__ float sc_sh[kDf2TopK];
+    __shared__ int32_t s_id[kDf2TopK];
+    __shared__ float s_ex[kDf2TopK];
     __shared__ int32_t prev_s;
 
     const int s = (int) blockIdx.x;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const DsDrawMeta* dm = draw_meta ? draw_meta + s : nullptr;
+    const bool stoch = dm != nullptr && dm->temperature > 0.0f && q_ids != nullptr && q_p != nullptr;
     pdl_wait();
 
     for (int d = 0; d < n_drafts; ++d) {
@@ -793,8 +801,25 @@ __global__ void __launch_bounds__(512) select_kernel(const int32_t* meta, int me
         if (warp == 0) {
             float bv = lane < kDf2TopK ? sc_sh[lane] : -INFINITY;
             int32_t bi = lane < kDf2TopK ? cand[r * 2 * kDf2TopK + lane] : 0x7fffffff;
-            const float my_sc = bv;
             const bool my_real = token_id(bi);
+            const float my_capped = my_real ? softcap_val(bv, cap) : -INFINITY;
+            if (stoch && lane < kDf2TopK) {
+                s_id[lane] = 0x7fffffff;
+                s_ex[lane] = -INFINITY;
+            }
+            if (stoch) __syncwarp();
+            if (stoch && my_real) {
+                int rk = 0;
+                for (int j = 0; j < kDf2TopK; ++j) {
+                    const int32_t jid = cand[r * 2 * kDf2TopK + j];
+                    if (!token_id(jid)) continue;
+                    const float jc = softcap_val(sc_sh[j], cap);
+                    if (better_cand(jc, jid, my_capped, bi)) ++rk;
+                }
+                s_id[rk] = bi;
+                s_ex[rk] = my_capped;
+            }
+            if (stoch) __syncwarp();
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) {
                 const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
@@ -815,11 +840,80 @@ __global__ void __launch_bounds__(512) select_kernel(const int32_t* meta, int me
                 }
             }
             // empty slots hold no probability mass; a row with no real candidate ends the drafts at its id
-            const float z16 = warp_sum(my_real ? __expf(softcap_val(my_sc, cap) - m_ref) : 0.f);
+            const float z16 = warp_sum(my_real ? __expf(my_capped - m_ref) : 0.f);
             if (lane == 0) {
-                ids_out[s * ids_stride + d] = bi;
-                conf_out[s * conf_stride + d] = token_id(bi) ? __expf(top - m_ref) / (z16 + tail_term) : 0.f;
-                prev_s = bi;
+                const float p_max_t1 = token_id(bi) ? __expf(top - m_ref) / (z16 + tail_term) : 0.f;
+                if (!stoch) {
+                    ids_out[s * ids_stride + d] = bi;
+                    conf_out[s * conf_stride + d] = p_max_t1;
+                    prev_s = bi;
+                } else {
+                    int32_t* q_ids_row = q_ids + (int64_t) r * kDf2TopK;
+                    float* q_p_row = q_p + (int64_t) r * kDf2TopK;
+                    int n_valid = 0;
+                    while (n_valid < kDf2TopK && token_id(s_id[n_valid])) ++n_valid;
+                    if (n_valid == 0) {
+                        for (int j = 0; j < kDf2TopK; ++j) {
+                            q_ids_row[j] = -1;
+                            q_p_row[j] = 0.0f;
+                        }
+                        ids_out[s * ids_stride + d] = bi;
+                        conf_out[s * conf_stride + d] = 0.0f;
+                        prev_s = bi;
+                    } else {
+                        int m = n_valid;
+                        if (dm->top_k > 0 && dm->top_k < m) m = dm->top_k;
+                        const float mx = s_ex[0];
+                        if (dm->top_p < 1.0f && m > 1) {
+                            double z1_sub = 0.0;
+                            for (int j = 0; j < m; ++j) z1_sub += exp((double) s_ex[j] - (double) mx);
+                            const double sum_full = p_max_t1 > 0.0f ? (1.0 / (double) p_max_t1) : z1_sub;
+                            const double z1 = (dm->top_k > 0 && dm->top_k <= n_valid) ? z1_sub : fmax(sum_full, z1_sub);
+                            const double thr_p = (double) dm->top_p * z1;
+                            double cum = 0.0;
+                            int cut = m;
+                            for (int j = 0; j < m; ++j) {
+                                cum += exp((double) s_ex[j] - (double) mx);
+                                if (cum >= thr_p) { cut = j + 1; break; }
+                            }
+                            const int mk = dm->min_keep > 1 ? dm->min_keep : 1;
+                            if (cut < mk) cut = mk < m ? mk : m;
+                            m = cut;
+                        }
+                        if (dm->min_p > 0.0f && m > 1) {
+                            const float thresh = mx + logf(dm->min_p);
+                            for (int j = 1; j < m; ++j)
+                                if (s_ex[j] < thresh) { m = j; break; }
+                        }
+                        const float inv_t = 1.0f / dm->temperature;
+                        const double smx = (double) (mx * inv_t);
+                        double e2[kDf2TopK];
+                        double z2 = 0.0;
+                        for (int j = 0; j < m; ++j) {
+                            e2[j] = exp((double) (s_ex[j] * inv_t) - smx);
+                            z2 += e2[j];
+                        }
+                        const float u = basalt::kernels::philox_uniform(
+                            dm->seed, (uint64_t) ((int64_t) dm->pos + 1 + d), basalt::kernels::kPhiloxDraft);
+                        double cum = 0.0;
+                        int pick_idx = m - 1;
+                        bool found = false;
+                        for (int j = 0; j < m; ++j) {
+                            const double qj = z2 > 0.0 ? e2[j] / z2 : (j == 0 ? 1.0 : 0.0);
+                            q_ids_row[j] = s_id[j];
+                            q_p_row[j] = (float) qj;
+                            cum += qj;
+                            if (!found && (double) u < cum) { pick_idx = j; found = true; }
+                        }
+                        for (int j = m; j < kDf2TopK; ++j) {
+                            q_ids_row[j] = -1;
+                            q_p_row[j] = 0.0f;
+                        }
+                        ids_out[s * ids_stride + d] = s_id[pick_idx];
+                        conf_out[s * conf_stride + d] = p_max_t1;
+                        prev_s = s_id[pick_idx];
+                    }
+                }
             }
         }
         if (d + 1 < n_drafts) __syncthreads();
@@ -945,10 +1039,12 @@ void dflash2_top16(const float* logits, const void* head_q8, bool head_planes, c
 void dflash2_select(const int32_t* meta, int meta_stride, const int32_t* cand, const float* tail_lse, const float* g,
                     const uint16_t* pred, const uint16_t* succ, int count, int n_drafts, float cap, int32_t* ids_out,
                     int ids_stride, float* conf_out, int conf_stride, void* stream, const int32_t* col_of,
-                    const uint16_t* pred_all, const uint16_t* succ_all) {
+                    const uint16_t* pred_all, const uint16_t* succ_all, const DsDrawMeta* draw_meta,
+                    int32_t* q_ids, float* q_p) {
     if (count <= 0 || n_drafts <= 0) return;
     launch_pdl(select_kernel, dim3((unsigned) count), dim3(512), 0, (cudaStream_t) stream, meta, meta_stride, cand,
-               tail_lse, g, pred, succ, n_drafts, cap, ids_out, ids_stride, conf_out, conf_stride, col_of, pred_all, succ_all);
+               tail_lse, g, pred, succ, n_drafts, cap, ids_out, ids_stride, conf_out, conf_stride, col_of, pred_all,
+               succ_all, draw_meta, q_ids, q_p);
     if (!stream) cudaDeviceSynchronize();
     check("select");
 }

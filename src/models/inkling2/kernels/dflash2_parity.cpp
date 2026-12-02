@@ -1074,6 +1074,85 @@ int main(int argc, char** argv) {
     test_top16_shortlist(bench);
     test_select_shortlist();
     test_select_empty();
+    {
+        // Stochastic selection parity: distinct IDs, drawn_id in q_ids, q_p > 0, sum(q_p) ~= 1.0, greedy unchanged
+        const int V = 2048, n_dr = 7;
+        const float cap = 30.0f;
+        const auto pred_h = bf16s(randn((size_t) V * kDf2Rank, 0.25f)), succ_h = bf16s(randn((size_t) V * kDf2Rank, 0.25f));
+        const auto g_h = randn((size_t) n_dr * kDf2Rank, 0.5f);
+        std::vector<int32_t> cand_h((size_t) n_dr * 32);
+        std::vector<float> tail_h((size_t) n_dr * 2);
+        for (int r = 0; r < n_dr; ++r) {
+            for (int c = 0; c < kDf2TopK; ++c) {
+                cand_h[(size_t) r * 32 + c] = 5 + r * 31 + c * 7;   // distinct valid ids < V
+                const float lv = 3.5f - 0.15f * (float) c;
+                std::memcpy(&cand_h[(size_t) r * 32 + 16 + c], &lv, 4);
+            }
+            tail_h[(size_t) 2 * r] = 1.5f;
+            tail_h[(size_t) 2 * r + 1] = 3.0f;
+        }
+        const std::vector<int32_t> meta_h = {42, 100};
+        uint16_t *pred_d = dev(pred_h), *succ_d = dev(succ_h);
+        float *g_d = dev(g_h), *tail_d = dev(tail_h);
+        int32_t *cand_d = dev(cand_h), *meta_d = dev(meta_h);
+        int32_t* ids_g = zeros<int32_t>(kDf2Block);
+        int32_t* ids_s = zeros<int32_t>(kDf2Block);
+        float* conf_g = zeros<float>(kDf2Block);
+        float* conf_s = zeros<float>(kDf2Block);
+        int32_t* q_ids_d = zeros<int32_t>((size_t) n_dr * kDf2TopK);
+        float* q_p_d = zeros<float>((size_t) n_dr * kDf2TopK);
+        DsDrawMeta dm_h{};
+        dm_h.anchor = 42;
+        dm_h.pos = 100;
+        dm_h.top_k = 0;
+        dm_h.top_p = 0.95f;
+        dm_h.min_p = 0.05f;
+        dm_h.min_keep = 1;
+        dm_h.temperature = 1.0f;
+        dm_h.seed = 123456789ull;
+        DsDrawMeta* dm_d = nullptr;
+        cudaMalloc(&dm_d, sizeof(DsDrawMeta));
+        basalt::core::device_copy(dm_d, &dm_h, sizeof(DsDrawMeta), cudaMemcpyHostToDevice);
+
+        dflash2_select(meta_d, 2, cand_d, tail_d, g_d, pred_d, succ_d, 1, n_dr, cap, ids_g, kDf2Block, conf_g, kDf2Block, nullptr);
+        dflash2_select(meta_d, 2, cand_d, tail_d, g_d, pred_d, succ_d, 1, n_dr, cap, ids_s, kDf2Block, conf_s, kDf2Block, nullptr,
+                       nullptr, nullptr, nullptr, dm_d, q_ids_d, q_p_d);
+        const auto h_ig = host(ids_g, n_dr), h_is = host(ids_s, n_dr);
+        const auto h_cs = host(conf_s, n_dr);
+        const auto h_qi = host(q_ids_d, (size_t) n_dr * kDf2TopK);
+        const auto h_qp = host(q_p_d, (size_t) n_dr * kDf2TopK);
+
+        // Greedy invariance when temp == 0
+        dm_h.temperature = 0.0f;
+        basalt::core::device_copy(dm_d, &dm_h, sizeof(DsDrawMeta), cudaMemcpyHostToDevice);
+        dflash2_select(meta_d, 2, cand_d, tail_d, g_d, pred_d, succ_d, 1, n_dr, cap, ids_g, kDf2Block, conf_g, kDf2Block, nullptr,
+                       nullptr, nullptr, nullptr, dm_d, q_ids_d, q_p_d);
+        const auto h_ig0 = host(ids_g, n_dr);
+
+        bool st_ok = (h_ig == h_ig0);
+        for (int i = 0; i < n_dr; ++i) {
+            bool in_q = false;
+            double qs = 0.0;
+            for (int j = 0; j < kDf2TopK; ++j) {
+                const int32_t id = h_qi[(size_t) i * kDf2TopK + j];
+                const float pr = h_qp[(size_t) i * kDf2TopK + j];
+                if (id >= 0) {
+                    if (!(pr > 0.0f)) st_ok = false;
+                    if (id == h_is[i]) in_q = true;
+                    qs += (double) pr;
+                    for (int k = j + 1; k < kDf2TopK; ++k)
+                        if (h_qi[(size_t) i * kDf2TopK + k] == id) st_ok = false;
+                } else if (pr != 0.0f) {
+                    st_ok = false;
+                }
+            }
+            if (!in_q || std::fabs(qs - 1.0) > 1e-4 || !(h_cs[i] >= 0.0f && h_cs[i] <= 1.001f)) st_ok = false;
+        }
+        std::printf("  %-44s %s\n", "select: stochastic draw + q export", st_ok ? "PASS" : "FAIL");
+        if (!st_ok) ++failures;
+        cudaFree(pred_d); cudaFree(succ_d); cudaFree(g_d); cudaFree(tail_d); cudaFree(cand_d); cudaFree(meta_d);
+        cudaFree(ids_g); cudaFree(ids_s); cudaFree(conf_g); cudaFree(conf_s); cudaFree(q_ids_d); cudaFree(q_p_d); cudaFree(dm_d);
+    }
     test_head_screen(bench);
     return failures ? 1 : 0;
 }

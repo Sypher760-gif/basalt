@@ -220,8 +220,8 @@ __global__ void q8_hadamard_to_planes_kernel(const uint8_t* __restrict__ blocks,
     }
 }
 
-template <int B>
-__global__ void hadamard_bf16_rows_kernel(uint16_t* __restrict__ data, int64_t rows, int64_t K) {
+template <class Elem, int B>
+__global__ void hadamard_rows_kernel(Elem* __restrict__ data, int64_t rows, int64_t K) {
     constexpr int kChunk = B == 128 ? 128 : 64;
     constexpr int kLanes = kChunk / 4;
     const int lane = threadIdx.x & 31;
@@ -232,22 +232,57 @@ __global__ void hadamard_bf16_rows_kernel(uint16_t* __restrict__ data, int64_t r
     const int64_t warp_ci0 = ci & ~(int64_t) ((32 / kLanes) - 1);
     if (warp_ci0 >= total_chunks) return;
     const bool live = ci < total_chunks;
-    uint2* ptr = nullptr;
+    Elem* ptr = nullptr;
     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (live) {
         const int64_t r = ci / nc;
         const int64_t c0 = (ci - r * nc) * kChunk;
-        ptr = reinterpret_cast<uint2*>(data + r * K + c0 + 4 * sub_lane);
-        const uint2 u = *ptr;
-        const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-        const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-        v[0] = p0.x; v[1] = p0.y; v[2] = p1.x; v[3] = p1.y;
+        ptr = data + r * K + c0 + 4 * sub_lane;
+        if constexpr (std::is_same_v<Elem, uint16_t>) {
+            const uint2 u = *reinterpret_cast<const uint2*>(ptr);
+            const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            v[0] = p0.x; v[1] = p0.y; v[2] = p1.x; v[3] = p1.y;
+        } else {
+            const float4 f = *reinterpret_cast<const float4*>(ptr);
+            v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w;
+        }
     }
     hadamard_warp4<B>(v, lane);
     if (!live) return;
-    const __nv_bfloat162 o0 = __floats2bfloat162_rn(v[0], v[1]);
-    const __nv_bfloat162 o1 = __floats2bfloat162_rn(v[2], v[3]);
-    *ptr = make_uint2(*reinterpret_cast<const unsigned*>(&o0), *reinterpret_cast<const unsigned*>(&o1));
+    if constexpr (std::is_same_v<Elem, uint16_t>) {
+        const __nv_bfloat162 o0 = __floats2bfloat162_rn(v[0], v[1]);
+        const __nv_bfloat162 o1 = __floats2bfloat162_rn(v[2], v[3]);
+        *reinterpret_cast<uint2*>(ptr) = make_uint2(*reinterpret_cast<const unsigned*>(&o0), *reinterpret_cast<const unsigned*>(&o1));
+    } else {
+        *reinterpret_cast<float4*>(ptr) = make_float4(v[0], v[1], v[2], v[3]);
+    }
+}
+
+template <class Elem>
+void launch_hadamard_rows(Elem* data, int64_t rows, int64_t K, int hadamard, void* stream, const char* caller) {
+    if (hadamard == 0 || rows <= 0) return;
+    if (!valid_hadamard_block(hadamard) || K <= 0 || K % 64 != 0 || K % hadamard != 0) {
+        basalt::log::error("basalt", "%s: %lld x %lld, hadamard=%d", caller, (long long) rows, (long long) K, hadamard);
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    auto run = [&]<int B>() {
+        constexpr int kChunk = B == 128 ? 128 : 64;
+        constexpr int kChunksPerBlock = 256 / (kChunk / 4);
+        const int64_t total_chunks = rows * (K / kChunk);
+        const unsigned grid = (unsigned) ((total_chunks + kChunksPerBlock - 1) / kChunksPerBlock);
+        hadamard_rows_kernel<Elem, B><<<grid, 256, 0, s>>>(data, rows, K);
+    };
+    if (hadamard == 16) run.operator()<16>();
+    else if (hadamard == 32) run.operator()<32>();
+    else if (hadamard == 64) run.operator()<64>();
+    else run.operator()<128>();
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "%s: %s", caller, cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 }  // namespace
 
@@ -331,28 +366,11 @@ void from_q8_hadamard(const void* q8_blocks, int64_t rows, int64_t K, int hadama
 }
 
 void hadamard_bf16_rows(uint16_t* data, int64_t rows, int64_t K, int hadamard, void* stream) {
-    if (hadamard == 0 || rows <= 0) return;
-    if (!valid_hadamard_block(hadamard) || K <= 0 || K % 64 != 0 || K % hadamard != 0) {
-        basalt::log::error("basalt", "nvfp4p::hadamard_bf16_rows: %lld x %lld, hadamard=%d", (long long) rows, (long long) K, hadamard);
-        std::exit(1);
-    }
-    const cudaStream_t s = (cudaStream_t) stream;
-    auto run = [&]<int B>() {
-        constexpr int kChunk = B == 128 ? 128 : 64;
-        constexpr int kChunksPerBlock = 256 / (kChunk / 4);
-        const int64_t total_chunks = rows * (K / kChunk);
-        const unsigned grid = (unsigned) ((total_chunks + kChunksPerBlock - 1) / kChunksPerBlock);
-        hadamard_bf16_rows_kernel<B><<<grid, 256, 0, s>>>(data, rows, K);
-    };
-    if (hadamard == 16) run.operator()<16>();
-    else if (hadamard == 32) run.operator()<32>();
-    else if (hadamard == 64) run.operator()<64>();
-    else run.operator()<128>();
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "nvfp4p::hadamard_bf16_rows: %s", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    launch_hadamard_rows(data, rows, K, hadamard, stream, "nvfp4p::hadamard_bf16_rows");
+}
+
+void hadamard_f32_rows(float* data, int64_t rows, int64_t K, int hadamard, void* stream) {
+    launch_hadamard_rows(data, rows, K, hadamard, stream, "nvfp4p::hadamard_f32_rows");
 }
 
 }  // namespace basalt::kernels::nvfp4p

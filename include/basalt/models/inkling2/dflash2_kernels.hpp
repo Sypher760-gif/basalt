@@ -95,6 +95,7 @@ void dflash2_top16(const float* logits, const void* head_q8, bool head_planes, c
 void dflash2_select(const int32_t* meta, int meta_stride, const int32_t* cand, const float* tail_lse, const float* g,
                     const uint16_t* pred, const uint16_t* succ, int count, int n_drafts, float cap, int32_t* ids_out,
                     int ids_stride, float* conf_out, int conf_stride, void* stream, const int32_t* col_of = nullptr,
-                    const uint16_t* pred_all = nullptr, const uint16_t* succ_all = nullptr);
+                    const uint16_t* pred_all = nullptr, const uint16_t* succ_all = nullptr,
+                    const DsDrawMeta* draw_meta = nullptr, int32_t* q_ids = nullptr, float* q_p = nullptr);
 
 }  // namespace basalt::models::inkling2
