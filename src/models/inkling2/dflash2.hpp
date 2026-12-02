@@ -196,6 +196,10 @@ private:
     int pending_ = 0;
     Dflash2Batch* batch_owner_ = nullptr;
     int batch_slot_ = -1;
+    float* hd_ref_d_ = nullptr;
+    int64_t ref_pos_ = -1;
+    int32_t ref_anchor_ = 0;
+    bool ref_dumped_ = false;
 };
 
 class Dflash2Batch {

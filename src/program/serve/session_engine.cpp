@@ -1023,8 +1023,20 @@ private:
     Flow restore_image() override {
         const int64_t positions = (int64_t) incoming->live.ids.size();
         // a conversation stored by a build whose running state had another layout is read again, not mounted
-        bool sized = incoming->live.state_a.size() == rt_.session().running_bytes();
-        for (const ConvCheckpoint& c : incoming->checkpoints) sized = sized && c.state_a.size() == rt_.session().running_bytes();
+        const auto running_size_at = [&](int64_t pos, size_t& out) -> bool {
+            if (rt_.session().running_bytes() == 0) {
+                out = 0;
+                return true;
+            }
+            basalt::core::RunningState rs;
+            if (!rt_.session().running_state(pos, false, rs).ok()) return false;
+            out = rs.bytes();
+            return true;
+        };
+        size_t want = 0;
+        bool sized = running_size_at(positions, want) && incoming->live.state_a.size() == want;
+        for (const ConvCheckpoint& c : incoming->checkpoints)
+            sized = sized && running_size_at((int64_t) c.ids.size(), want) && c.state_a.size() == want;
         basalt::model::Result r = sized ? rt_.session().restore_cells(incoming->kv, positions)
                                         : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
         if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);

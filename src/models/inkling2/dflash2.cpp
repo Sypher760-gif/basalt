@@ -24,6 +24,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -542,6 +543,8 @@ bool Dflash2Hook::init(const Dflash2Weights* w, const Geometry& g, int64_t conte
     draw_meta_d_ = (DsDrawMeta*) dev(sizeof(DsDrawMeta), ok);
     q_ids_d_ = (int32_t*) dev((size_t) kDf2Drafts * kDf2TopK * 4, ok);
     q_p_d_ = (float*) dev((size_t) kDf2Drafts * kDf2TopK * 4, ok);
+    if (const char* rp = std::getenv("BASALT_DUMP_DF2_REF"); rp && *rp)
+        hd_ref_d_ = (float*) dev((size_t) kDf2Drafts * kE * sizeof(float), ok);
     if (ok && cudaMallocHost((void**) &meta_h_, 2 * 4) != cudaSuccess) ok = false;
     if (meta_h_) pinned_.push_back(meta_h_);
     if (ok && cudaMallocHost((void**) &ids_h_, kDf2Block * 4) != cudaSuccess) ok = false;
@@ -766,6 +769,7 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
     // the head's rows (the draft vocabulary's, else every token's) screened on the FP4 tensor cores, as the batched
     // drafter screens them; dflash2_top16 rescores the best on the Q8 head
     dflash2_norm_draft_pack(s.x, w.norm, d.rms_eps, kDf2Block, 1, n, s.act_a, s.hq, s.hd, stream);
+    if (hd_ref_d_) cudaMemcpyAsync(hd_ref_d_, s.hd, (size_t) n * kE * sizeof(float), cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
     if (w.head_hadamard > 0) bk::nvfp4p::hadamard_f32_rows(s.hd, n, kE, w.head_hadamard, stream);
     bp::fp4_dense::quantize(s.hd, n, kE, kE, s.head_act, s.head_gs, stream);
     bp::fp4_dense::product(w.head_fp4, w.head_fp4_scale, w.head_rows, kE, s.head_act, s.head_gs, n, s.logits, w.head_rows,
@@ -823,6 +827,8 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
     const auto& s = w_->shared_scr_;
     meta_h_[0] = anchor;
     meta_h_[1] = (int32_t) pos;
+    ref_pos_ = pos;
+    ref_anchor_ = anchor;
     cudaMemcpyAsync(meta_d_, meta_h_, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, (cudaStream_t) stream);
     if (draw && draw->temperature > 0.0f) {
         *draw_meta_h_ = *draw;
@@ -883,6 +889,24 @@ model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& 
         ids[i] = ids_h_[i];
         conf[i] = conf_h_[i];
         ++n;
+    }
+    if (hd_ref_d_ && !ref_dumped_ && ref_pos_ >= 48 && n > 0) {
+        if (const char* rp = std::getenv("BASALT_DUMP_DF2_REF"); rp && *rp) {
+            std::vector<float> hd_h((size_t) n * kE);
+            if (cudaMemcpy(hd_h.data(), hd_ref_d_, hd_h.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                if (std::FILE* fp = std::fopen(rp, "wb")) {
+                    const uint32_t hdr[4] = {0x44463252u, (uint32_t) ref_pos_, (uint32_t) ref_anchor_, (uint32_t) n};
+                    std::fwrite(hdr, sizeof(uint32_t), 4, fp);
+                    std::fwrite(ids_h_, sizeof(int32_t), (size_t) n, fp);
+                    std::fwrite(conf_h_, sizeof(float), (size_t) n, fp);
+                    std::fwrite(hd_h.data(), sizeof(float), hd_h.size(), fp);
+                    std::fclose(fp);
+                    ref_dumped_ = true;
+                    basalt::log::info("basalt inkling2", "BASALT_DUMP_DF2_REF: wrote reference block at pos=%lld n=%d to %s",
+                                      (long long) ref_pos_, n, rp);
+                }
+            }
+        }
     }
     if (drawn_active_) drawn_n_ = std::min(drawn_n_, n);
     pending_ = 0;

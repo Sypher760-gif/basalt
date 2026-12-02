@@ -49,9 +49,12 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -63,6 +66,40 @@ namespace basalt::models::inkling2 {
 namespace {
 
 namespace bk = basalt::kernels;
+
+inline uint16_t f32_to_bf16(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x0040u);
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+std::mutex& tap_dump_mu() { static std::mutex m; return m; }
+std::FILE* tap_dump_file() {
+    static std::FILE* fp = []() -> std::FILE* {
+        const char* p = std::getenv("BASALT_DUMP_TAPS");
+        if (!p || !*p) return nullptr;
+        std::FILE* f = std::fopen(p, "wb");
+        if (!f) basalt::log::warn("basalt inkling2", "BASALT_DUMP_TAPS: failed to open %s", p);
+        else basalt::log::info("basalt inkling2", "BASALT_DUMP_TAPS: streaming accepted BF16 taps to %s", p);
+        return f;
+    }();
+    return fp;
+}
+uint32_t next_tap_seq_id() {
+    static uint32_t seq = 0;
+    return ++seq;
+}
+void write_tap_chunk(uint32_t seq_id, int64_t pos0, const int32_t* tokens, const uint16_t* taps_bf16, int n_rows, int width) {
+    if (n_rows <= 0 || seq_id == 0) return;
+    std::FILE* fp = tap_dump_file();
+    if (!fp) return;
+    const uint32_t hdr[4] = {0x54415031u, seq_id, (uint32_t) pos0, (uint32_t) n_rows};
+    std::lock_guard<std::mutex> lk(tap_dump_mu());
+    std::fwrite(hdr, sizeof(uint32_t), 4, fp);
+    std::fwrite(tokens, sizeof(int32_t), (size_t) n_rows, fp);
+    std::fwrite(taps_bf16, sizeof(uint16_t), (size_t) n_rows * 4u * (size_t) width, fp);
+    std::fflush(fp);
+}
 
 // A card with less L2 than this loses more to the guessed experts' prefetch (it evicts the core layers' attention and
 // projection working set from L2) than the prefetch saves; such a card leaves the guess out.
@@ -308,6 +345,7 @@ public:
     explicit Session(InklingModel& m) : m_(m), g_(m.geo()) {}
     ~Session() override {
         if (sh_) std::erase(sh_->heat_sessions, this);
+        if (dump_taps_on_ && dump_staged_n_ > 0) flush_staged_taps(dump_staged_pos_ + dump_staged_n_);
         if (stream_) cudaStreamSynchronize(stream_);
         if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);
         if (!drain_fills()) {   // a fill that may still run keeps what it writes: the buffers and the shared scratch
@@ -555,6 +593,7 @@ public:
         if (!dspark_.init(m_.dspark(), g_, m_.context(), call_rows, sh_->tap, m_.flags().diag_dump,   // DSPARK HOOKS
                           m_.cache_int8() || m_.cache_nvfp4(), err))
             return false;
+        dump_taps_on_ = tap_dump_file() != nullptr;
         count_backed();
         // without the pool the caches back the whole context at start, held; with it nothing until a conversation comes
         if (!m_.flags().kv_pool && !ensure_positions(m_.context(), err)) return false;
@@ -577,6 +616,14 @@ public:
         std::string err;
         const int64_t loaned_before = m_.loaned();
         if (heat_tally_) settle_window(r.pos);
+        if (dump_taps_on_) {
+            if (r.pos == 0) {
+                flush_staged_taps(dump_staged_pos_ + dump_staged_n_);
+                dump_seq_id_ = 0;
+            } else {
+                flush_staged_taps(r.pos);
+            }
+        }
         if (r.pos == 0 && !restart_positions(r.n_tokens, 0)) return wedged();
         if (!ensure_positions(r.pos + r.n_tokens, err)) return grow_failed(err);
         if (heat_tally_) {   // the placement changes due at this position, before any row at or past it runs
@@ -610,6 +657,11 @@ public:
                 win_off_ = t0;
                 win_rows_ = n;
             }
+            if (dump_taps_on_ && dspark_.on()) {
+                dump_win_pos_ = r.pos;
+                stage_tap_rows(r.pos + t0, r.tokens + t0, n);
+                if (!last) flush_staged_taps(r.pos + t0 + n);
+            }
             lookups_ += (int64_t) n * g_.n_used * (int64_t) g_.visits.size();
             for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
             head_rows_ = head;
@@ -639,6 +691,7 @@ public:
     model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override {
         for (int i = 0; i < n; ++i) {
             Session& s = *static_cast<Session*>(sessions[i]);
+            if (s.dump_taps_on_ && s.dump_staged_n_ > 0) s.flush_staged_taps(s.dump_win_pos_ + std::max(0, kept[i]));
             if (s.win_rows_ > 0) s.fold_rows(std::clamp(kept[i] - s.win_off_, 0, s.win_rows_));
             for (const BatchSeg& b : batch_segs_)   // a batch's: on this session, its leader
                 if (b.s == &s) fold_rows(std::clamp(kept[i], 0, b.rows), nullptr, b.row0);
@@ -808,6 +861,14 @@ public:
         // a request's start: the copies follow the lookups so far (a staged read takes the loan's memory back first)
         if (heat_tally_ && !staged) rebalance_copies(r.pos + r.n_tokens, true);
         if (m_.wedged()) return wedged();
+        if (dump_taps_on_) {
+            if (r.pos == 0) {
+                flush_staged_taps(dump_staged_pos_ + dump_staged_n_);
+                dump_seq_id_ = 0;
+            } else {
+                flush_staged_taps(r.pos);
+            }
+        }
         hist_.resize((size_t) r.pos);
         stale_ = true;   // until the rows are in (an error or an exception leaves it set)
         tally_dirty_ = true;
@@ -874,6 +935,10 @@ public:
             if (r.stop && r.stop()) break;
             const int k = std::min(kWindowRows, t0 + n - t);
             if (!forward(r.tokens + t, nullptr, k, r.pos + t, 0, err, false)) return {model::Status::Error, "inkling2: " + err};
+            if (dump_taps_on_ && dspark_.on()) {
+                stage_tap_rows(r.pos + t, r.tokens + t, k);
+                flush_staged_taps(r.pos + t + k);
+            }
             if (heat_tally_) fold_rows(k);
             for (int i = 0; i < k; ++i) hist_.push_back(r.tokens[t + i]);
             if (r.progress && (((t - t0) / kWindowRows) % 64 == 63 || t + k == t0 + n)) {
@@ -1232,6 +1297,7 @@ public:
         return val;
     }
     int window_read() const {
+        if (dump_taps_on_) return 1000000;
         if (!m_.has_spill()) return kChunkRead;
         return m_.loaned() > 0 ? loan_window_read() : kSpillWindowRead;
     }
@@ -1254,6 +1320,7 @@ public:
     }
     // The caches give their pools back what lies past `keep` positions.
     bool trim_to(int64_t keep) {
+        if (dump_taps_on_ && dump_staged_n_ > 0) flush_staged_taps(keep);
         if (!m_.flags().kv_pool) return caches_usable();   // --kv-pool off: a slot keeps its whole context
         const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
         const uint64_t base = backing_bytes(), d0 = dspark_.backing_bytes();
@@ -1403,8 +1470,8 @@ public:
             std::vector<core::DeviceRegion>& to = slot_card_[i] ? st.peer_regions : st.regions;
             if (c.ring) {   // the cells the positions up to pos + kWindowRows sit in: the ring's first ones until it wraps
                 const size_t cells = (size_t) std::min<int64_t>(c.cap, pos + kWindowRows);
-                to.push_back({c.k, (size_t) kKvHeads * cells * row_bytes()});
-                to.push_back({c.v, (size_t) kKvHeads * cells * row_bytes()});
+                to.push_back({c.k, (size_t) kKvHeads * cells * visit_row_bytes(c.ring)});
+                to.push_back({c.v, (size_t) kKvHeads * cells * visit_row_bytes(c.ring)});
             }
             to.push_back({c.k_ring, kv_ring});
             to.push_back({c.v_ring, kv_ring});
@@ -2529,6 +2596,56 @@ private:
     bool has_sampling_ = false;
     bool warm_reclaimed_ = false;
     int head_rows_ = 0;
+
+    void stage_tap_rows(int64_t pos0, const int32_t* tokens, int rows) {
+        if (rows <= 0 || !dspark_.on()) return;
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return;
+        const int E = g_.n_embd;
+        dump_f32_tmp_.resize((size_t) rows * (size_t) E);
+        dump_staged_bf16_.resize((size_t) rows * 4u * (size_t) E);
+        for (int slot = 0; slot < 4; ++slot) {
+            if (cudaMemcpy(dump_f32_tmp_.data(), dspark_.tap(slot), (size_t) rows * (size_t) E * sizeof(float),
+                           cudaMemcpyDeviceToHost) != cudaSuccess) {
+                dump_staged_n_ = 0;
+                return;
+            }
+            for (int r = 0; r < rows; ++r) {
+                const float* src = dump_f32_tmp_.data() + (size_t) r * (size_t) E;
+                uint16_t* dst = dump_staged_bf16_.data() + ((size_t) r * 4u + (size_t) slot) * (size_t) E;
+                for (int c = 0; c < E; ++c) dst[c] = f32_to_bf16(src[c]);
+            }
+        }
+        dump_staged_toks_.assign(tokens, tokens + rows);
+        dump_staged_pos_ = pos0;
+        dump_staged_n_ = rows;
+    }
+    void flush_staged_taps(int64_t keep_until_pos) {
+        if (dump_staged_n_ <= 0) return;
+        const int n_keep = (int) std::clamp<int64_t>(keep_until_pos - dump_staged_pos_, 0, dump_staged_n_);
+        if (n_keep > 0) {
+            if (dump_staged_pos_ == 0) {
+                dump_seq_id_ = next_tap_seq_id();
+                dump_written_end_ = 0;
+            } else if (dump_staged_pos_ != dump_written_end_) {
+                dump_seq_id_ = 0;
+            }
+            if (dump_seq_id_ > 0) {
+                write_tap_chunk(dump_seq_id_, dump_staged_pos_, dump_staged_toks_.data(), dump_staged_bf16_.data(),
+                                n_keep, g_.n_embd);
+                dump_written_end_ += n_keep;
+            }
+        }
+        dump_staged_n_ = 0;
+    }
+    bool dump_taps_on_ = false;
+    uint32_t dump_seq_id_ = 0;
+    int64_t dump_written_end_ = 0;
+    int64_t dump_win_pos_ = 0;
+    int64_t dump_staged_pos_ = 0;
+    int dump_staged_n_ = 0;
+    std::vector<int32_t> dump_staged_toks_;
+    std::vector<float> dump_f32_tmp_;
+    std::vector<uint16_t> dump_staged_bf16_;
 };
 
 }  // namespace
