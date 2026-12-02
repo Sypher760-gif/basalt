@@ -208,13 +208,13 @@ public:
     /// Null `base`: the arena goes; false when a loan upload into it could not be confirmed finished (its memory must not be
     /// freed then).
     bool set_prompt_arena(uint8_t* base, uint64_t bytes);
-    /// After a decode window: starts the loan's uploads when one is due (`publish_at`: the position its copies become
-    /// visible at) and queues their next bounded part. Never makes a copy visible.
-    bool submit_loan(int64_t publish_at);
-    /// Whether uploads wait to be published, and the position they are published at.
-    bool loan_pending() const { return loan_publish_at_ >= 0; }
-    int64_t loan_publish_at() const { return loan_publish_at_; }
-    /// Queues what is left of the loan, waits for all of it and points the table entries at the copies (on `stream`).
+    /// After a decode window: starts the loan's uploads when one is due (`base_pos`: the window's position, from which
+    /// progressive tranches publish at `+4/+8/+12/+16`) and queues their next bounded part. Never makes a copy visible.
+    bool submit_loan(int64_t base_pos);
+    /// Whether tranche uploads wait to be published, and the position the next tranche is published at.
+    bool loan_pending() const { return loan_tranche_next_ < loan_tranches_.size(); }
+    int64_t loan_publish_at() const { return loan_pending() ? loan_tranches_[loan_tranche_next_].publish_at : -1; }
+    /// Queues uploads through the due tranche(s), waits for that tranche event and points the table entries at the copies (on `stream`).
     /// `at`: the position it is published at (the log line names it).
     bool publish_loan(void* stream, int64_t at);
     /// Waits for the uploads, sets the loaned entries back to 0 (the CPU computes them again) and frees the regions.
@@ -373,14 +373,23 @@ private:
     bool copies_retired_ = false;   ///< a granule of the range could not be unmapped: no promote copies into it again
     std::vector<int> layer_copies_;   ///< [layer] RAM experts with a card copy (paid or loaned)
     // the prompt loan: the idle regions, the loaned (layer, expert) pairs in loan order (flag per pair, copy_ holds the address)
+    static constexpr int kLoanTranches = 4;
     bool loan_ready();
-    bool queue_loan(uint64_t budget);
+    bool queue_loan(uint64_t budget, size_t must_end = 0);
     bool drain_loan_upload();
     struct LoanUpload { size_t pair; uint8_t* ptr; };
+    struct LoanTranche {
+        int64_t publish_at = -1;
+        size_t end = 0;   // cumulative end index in loan_plan_
+    };
     void* loan_stream_ = nullptr;
-    void* loan_event_ = nullptr;
+    void* loan_events_[kLoanTranches] = {};
     std::vector<LoanUpload> loan_plan_;   ///< the loan fixed at its start: each pair and its place, in rank order
+    std::vector<LoanTranche> loan_tranches_;
     size_t loan_next_ = 0;                ///< the plan's uploads queued so far
+    size_t loan_recorded_ = 0;            ///< tranches whose completion event has been recorded on loan_stream_
+    size_t loan_published_ = 0;           ///< loan_plan_ entries published so far
+    size_t loan_tranche_next_ = 0;        ///< next unpublished tranche in loan_tranches_
     bool loan_inflight_ = false;          ///< uploads queued since the copy stream was last confirmed idle
     bool loan_stuck_ = false;             ///< an upload or a reader of the loan could not be confirmed finished: its memory is never released
     uint8_t* loan_arena_ = nullptr;
@@ -392,7 +401,6 @@ private:
     std::vector<size_t> loan_list_;
     int loan_state_ = 0;              ///< 0: not set up, 1: ready, -1: not available
     bool loan_due_ = true;            ///< the next decode window starts a new ranked fill
-    int64_t loan_publish_at_ = -1;    ///< the position the queued uploads are published at (-1: none queued)
     // [vision] the experts' memory lent to the image encoder: each lent range's bytes, in RAM until refill
     struct LentRange {
         size_t range = 0;

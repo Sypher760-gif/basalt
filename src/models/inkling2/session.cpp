@@ -631,7 +631,7 @@ public:
             m_.reclaim_room(m_.held_free(m_.elastic_keep()), true, "reclaim warmup");
             if (m_.wedged()) return wedged();
         }
-        if (heat_tally_ && !m_.submit_loan(r.pos + kLoanLagRows)) return wedged();
+        if (heat_tally_ && !m_.submit_loan(r.pos)) return wedged();
         return {};
     }
 
@@ -866,6 +866,7 @@ public:
     }
     // Rows [t0, t0 + n) of a read as decode windows on the session's scratch.
     model::Result read_windows(const model::PrefillRequest& r, int t0, int n) {
+        if (heat_tally_ && m_.loan_pending() && r.pos >= m_.loan_publish_at() && !publish_loan(r.pos)) return wedged();
         std::string err;
         if (!admit(err)) return {model::Status::Error, "inkling2: " + err};
         const Admitted held{*this};
@@ -1101,7 +1102,6 @@ public:
     // windows before).
     static constexpr int kRebalanceSwaps = 64;
     static constexpr int64_t kRebalanceRows = 256;
-    static constexpr int64_t kLoanLagRows = 32;
 
     // The decode read-ahead's saved expert addresses (rec_blobs_, written by the window before) are dropped once a copy has
     // moved or gone since: their memory may hold another expert or be unmapped. The epoch counts as seen once the drop is
@@ -1220,7 +1220,21 @@ public:
         return false;
     }
     // The most rows a prompt read takes as decode windows (a longer one runs the prompt path).
-    int window_read() const { return m_.has_spill() ? kSpillWindowRead : kChunkRead; }
+    // When loaned copies are active, avoid recalling ~1.7 GiB of warm GPU experts on medium incremental turns.
+    static int loan_window_read() {
+        static const int val = [] {
+            if (const char* e = std::getenv("BASALT_LOAN_WINDOW_READ")) {
+                const int v = std::atoi(e);
+                if (v >= kSpillWindowRead) return std::clamp(v, kSpillWindowRead, 1024);
+            }
+            return 128;
+        }();
+        return val;
+    }
+    int window_read() const {
+        if (!m_.has_spill()) return kChunkRead;
+        return m_.loaned() > 0 ? loan_window_read() : kSpillWindowRead;
+    }
     // The positions a grow maps at once: an allocation granule of a full visit's cache.
     int64_t kv_step() const { return std::max<int64_t>(1, (int64_t) (core::vmm::granularity() / cell_bytes())); }
     // The positions the caches stay backed for from start to end: one grow step (the pool counts one a slot).

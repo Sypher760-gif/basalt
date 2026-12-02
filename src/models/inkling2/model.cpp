@@ -47,7 +47,7 @@ namespace {
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
 // The loan's uploads queued after one decode window: well under a window's time on the bus, so they overlap decode.
-constexpr uint64_t kLoanBytesPerWindow = 192 * kMiB;
+constexpr uint64_t kLoanBytesPerWindow = 384 * kMiB;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeBF16 = 30;
@@ -147,7 +147,8 @@ InklingModel::InklingModel() = default;
 InklingModel::~InklingModel() {
     // an upload that may still run keeps everything it reads or writes (and the stream it runs on)
     if (!drain_loan_upload() || loan_stuck_) return;
-    if (loan_event_) cudaEventDestroy((cudaEvent_t) loan_event_);
+    for (void* ev : loan_events_)
+        if (ev) cudaEventDestroy((cudaEvent_t) ev);
     if (loan_stream_) cudaStreamDestroy((cudaStream_t) loan_stream_);
     peer_.reset();
     for (const auto& [d, p] : peer_bufs_) {
@@ -1689,9 +1690,17 @@ bool InklingModel::loan_ready() {
         return false;
     }
     cudaStream_t copy = nullptr;
-    cudaEvent_t uploaded = nullptr;
-    if (cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&uploaded, cudaEventDisableTiming) != cudaSuccess) {
+    bool ev_ok = cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking) == cudaSuccess;
+    for (int t = 0; ev_ok && t < kLoanTranches; ++t) {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) ev_ok = false;
+        else loan_events_[t] = ev;
+    }
+    if (!ev_ok) {
+        for (void*& ev : loan_events_) {
+            if (ev) cudaEventDestroy((cudaEvent_t) ev);
+            ev = nullptr;
+        }
         if (copy) cudaStreamDestroy(copy);
         cudaFreeHost(loan_addr_);
         loan_addr_ = nullptr;
@@ -1699,7 +1708,6 @@ bool InklingModel::loan_ready() {
         return false;
     }
     loan_stream_ = copy;
-    loan_event_ = uploaded;
     const uint64_t gran = core::vmm::granularity();
     if (!staging_.empty() && gran) {
         const uint64_t bytes = (uint64_t) staging_.size() * gran;
@@ -1721,15 +1729,15 @@ bool InklingModel::loan_ready() {
 }
 
 
-// Queues the plan's next uploads on the copy stream, `budget` bytes of them (at least one). An upload is queued whether or
-// not its expert has a paid copy by then: which ones publish is decided at publication, from the placement there.
-bool InklingModel::queue_loan(uint64_t budget) {
+// Queues the plan's next uploads on the copy stream, `budget` bytes of them (at least one, and at least through `must_end`).
+// Records each crossed tranche's completion event in order so early tranches can publish without waiting on later ones.
+bool InklingModel::queue_loan(uint64_t budget, size_t must_end) {
     const cudaStream_t copy = (cudaStream_t) loan_stream_;
     uint64_t bytes = 0;
     while (loan_next_ < loan_plan_.size()) {
         const auto& [pair, ptr] = loan_plan_[loan_next_];
         const uint64_t stride = copy_stride(pair);
-        if (bytes && (bytes >= budget || stride > budget - bytes)) break;
+        if (loan_next_ >= must_end && bytes && (bytes >= budget || stride > budget - bytes)) break;
         loan_inflight_ = true;
         if (cudaMemcpyAsync(ptr, copy_source(pair), stride, cudaMemcpyDefault, copy) != cudaSuccess) {
             wedge();
@@ -1738,16 +1746,19 @@ bool InklingModel::queue_loan(uint64_t budget) {
         }
         ++loan_next_;
         bytes += stride;
-    }
-    if (bytes > 0 && cudaEventRecord((cudaEvent_t) loan_event_, copy) != cudaSuccess) {
-        wedge();
-        basalt::log::error("basalt inkling2", "a prompt loan completion event could not be queued; restart the engine");
-        return false;
+        while (loan_recorded_ < loan_tranches_.size() && loan_next_ >= loan_tranches_[loan_recorded_].end) {
+            if (cudaEventRecord((cudaEvent_t) loan_events_[loan_recorded_], copy) != cudaSuccess) {
+                wedge();
+                basalt::log::error("basalt inkling2", "a prompt loan completion event could not be queued; restart the engine");
+                return false;
+            }
+            ++loan_recorded_;
+        }
     }
     return true;
 }
 
-bool InklingModel::submit_loan(int64_t publish_at) {
+bool InklingModel::submit_loan(int64_t base_pos) {
     if (wedged()) return false;
     if (lent_) return true;
     if (loan_due_) {   // the plan: the highest-ranked RAM experts without a copy now, packed into the regions in rank order
@@ -1756,14 +1767,26 @@ bool InklingModel::submit_loan(int64_t publish_at) {
         const std::array regions{loan_arena_bytes_, loan_stage_bytes_};
         std::array<uint64_t, 2> at{};
         loan_plan_.clear();
+        loan_tranches_.clear();
         loan_next_ = 0;
+        loan_recorded_ = 0;
+        loan_published_ = 0;
+        loan_tranche_next_ = 0;
         for (const size_t pair : by_score_desc(heat_, copy_candidates())) {
             const auto slot = next_loan_slot(copy_stride(pair), regions, at);
             if (!slot) break;
             loan_plan_.push_back({pair, (slot->region == 0 ? loan_arena_ : loan_stage_) + slot->offset});
         }
         loan_list_.reserve(loan_plan_.size());
-        if (!loan_plan_.empty()) loan_publish_at_ = publish_at;
+        const size_t N = loan_plan_.size();
+        size_t prev_end = 0;
+        for (int k = 1; k <= kLoanTranches; ++k) {
+            const size_t end = (N * (size_t) k + (size_t) (kLoanTranches - 1)) / (size_t) kLoanTranches;
+            if (end > prev_end) {
+                loan_tranches_.push_back({base_pos + 4LL * k, end});
+                prev_end = end;
+            }
+        }
     }
     return !loan_pending() || queue_loan(kLoanBytesPerWindow);
 }
@@ -1771,18 +1794,22 @@ bool InklingModel::submit_loan(int64_t publish_at) {
 bool InklingModel::publish_loan(void* stream, int64_t at) {
     if (wedged()) return false;
     if (!loan_pending()) return true;
-    loan_publish_at_ = -1;
-    if (!queue_loan(~0ull)) return false;
-    // the whole plan becomes visible here, at a position the token stream fixes, however long its uploads took
-    if (loan_inflight_ && cudaEventSynchronize((cudaEvent_t) loan_event_) != cudaSuccess) {
+    size_t last_t = loan_tranche_next_;
+    if (loan_tranches_[last_t].publish_at > at) return true;
+    while (last_t + 1 < loan_tranches_.size() && loan_tranches_[last_t + 1].publish_at <= at) ++last_t;
+    const size_t target_end = loan_tranches_[last_t].end;
+    if (loan_next_ < target_end && !queue_loan(~0ull, target_end)) return false;
+    // only the due tranche(s) become visible here, at positions fixed by the token stream
+    if (loan_recorded_ <= last_t || cudaEventSynchronize((cudaEvent_t) loan_events_[last_t]) != cudaSuccess) {
         wedge();
         basalt::log::error("basalt inkling2", "a prompt loan upload failed; restart the engine");
         return false;
     }
-    loan_inflight_ = false;
+    if (loan_next_ == loan_plan_.size() && last_t + 1 == loan_tranches_.size()) loan_inflight_ = false;
     const int64_t before = card_copies();
     const size_t ne = geo().n_expert;
-    for (const auto& [pair, ptr] : loan_plan_) {
+    for (size_t idx = loan_published_; idx < target_end; ++idx) {
+        const auto& [pair, ptr] = loan_plan_[idx];
         if (copy_[pair]) continue;   // a paid copy came after the plan: its place stays unused
         const size_t l = pair / ne, e = pair % ne;
         auto& addr = loan_addr_[loan_list_.size()];
@@ -1799,7 +1826,16 @@ bool InklingModel::publish_loan(void* stream, int64_t at) {
         loan_list_.push_back(pair);
         ++layer_copies_[l];
     }
-    loan_plan_.clear();
+    loan_published_ = target_end;
+    loan_tranche_next_ = last_t + 1;
+    if (loan_tranche_next_ >= loan_tranches_.size()) {
+        loan_plan_.clear();
+        loan_tranches_.clear();
+        loan_next_ = 0;
+        loan_recorded_ = 0;
+        loan_published_ = 0;
+        loan_tranche_next_ = 0;
+    }
     if (before != card_copies()) ++epoch_;
     log_copy_change(("prompt loan at " + std::to_string(at)).c_str(), before);
     return true;
@@ -1828,8 +1864,11 @@ bool InklingModel::recall_loan(void* stream, const std::string& event) {
     }
     if (!drain_loan_upload()) return false;
     loan_plan_.clear();
+    loan_tranches_.clear();
     loan_next_ = 0;
-    loan_publish_at_ = -1;
+    loan_recorded_ = 0;
+    loan_published_ = 0;
+    loan_tranche_next_ = 0;
     loan_due_ = true;
     if (loaned() == 0) return true;
     const int64_t before = card_copies();
