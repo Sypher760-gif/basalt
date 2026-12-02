@@ -239,6 +239,36 @@ int main(int argc, char** argv) {
                     }
         }
     }
+    {
+        const Format& fm = formats.back();   // NVFP4
+        cpu::NativeFmt fmt = fm.f;
+        fmt.nvfp4_prefetch = true;
+        cpu::ExpertPool warm_pool(7);
+        warm_pool.warm_reserve(2 * fmt.bytes, 2);
+        float baseline[MAXT][H], output[MAXT][H];
+        cpu::ExpertJobMulti job{};
+        job.blob = fm.blobs[0].data();
+        for (int t = 0; t < MAXT; ++t) {
+            job.nact[t] = fm.nact[(size_t) t].data();
+            job.out[t] = output[t];
+        }
+        for (int nt = 1; nt <= MAXT; ++nt) {
+            float* ref[MAXT];
+            for (int t = 0; t < nt; ++t) ref[t] = baseline[t];
+            serial_expert(fm, job.blob, nt, ref);
+            job.nt = nt;
+            warm_pool.warm_expert(fmt, fm.blobs[0].data());
+            warm_pool.warm_expert(fmt, fm.blobs[1].data());
+            warm_pool.warm_start();
+            warm_pool.warm_clear();   // a doorbell cancels idle reads before dispatch
+            warm_pool.run_split_multi_native(fmt, &job, 1);
+            ++checked;
+            if (std::memcmp(baseline, output, (size_t) nt * H * sizeof(float)) != 0) {
+                std::printf("MISMATCH NVFP4 warming and prefetch, 7 workers, %d tokens\n", nt);
+                ++bad;
+            }
+        }
+    }
     std::printf("pool_native_test: %d runs over %zu formats, %d mismatches\n", checked, formats.size(), bad);
 
     // Bounds checks in native_fmt and expert_layout_load_text, Q2_0 null-act fallback, and Q2_0 swiglu_limit parity.

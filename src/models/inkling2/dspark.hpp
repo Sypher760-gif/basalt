@@ -83,6 +83,13 @@ public:
     /// After the start's reads have landed: the recurrence's projection split, the head folds made from the target's
     /// Q8_0 head (`head`, n_vocab rows), and the target's embedding (BF16 rows, device-readable) and embedding norm noted.
     model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, void* stream);
+    void set_head_nvfp4(const void* head_fp4, const float* scale, int64_t fp4_rows, const uint16_t* tail, int hadamard = 0) {
+        head = head_fp4;
+        head_fp4_scale = scale;
+        head_fp4_rows = fp4_rows;
+        head_tail = tail;
+        head_hadamard = hadamard;
+    }
     uint64_t bytes() const { return bytes_; }
     DsHead head_args() const;
 
@@ -103,6 +110,11 @@ public:
     float* fold_bp = nullptr;            ///< fold_b in the screen's row order
     void *head_sc = nullptr, *fold_sc = nullptr;   ///< the head's and the fold's 2-bit copies (the draft head's screen)
     const void* head = nullptr;          ///< the target's Q8_0 head [n_vocab][width]
+    const float* head_fp4_scale = nullptr; ///< non-null when head is NVFP4_PLANES
+    int64_t head_fp4_rows = 0;
+    const uint16_t* head_tail = nullptr;
+    int head_hadamard = 0;
+    const int32_t* keep_ids = nullptr;   ///< non-null when LM head is vocab-trimmed (compact row -> real token id)
     const uint16_t* embedding = nullptr; ///< the target's BF16 embedding rows
     const float* embed_norm = nullptr;
 
@@ -121,7 +133,7 @@ public:
 
 private:
     mutable SharedScratch shared_scr_;
-    friend model::Result dspark_plan(const Pack&, core::LoadPlan&, int, int, std::unique_ptr<DsparkWeights>&);
+    friend model::Result dspark_plan(const Pack&, core::LoadPlan&, int, int, std::unique_ptr<DsparkWeights>&, int, const int32_t*);
     void* dev(size_t bytes, bool& ok);
     void* mapped(size_t bytes, bool& ok);   ///< mapped host memory; the device's pointer to it
     std::vector<void*> allocs_, pinned_;
@@ -131,7 +143,8 @@ private:
 
 /// The pack's drafter queued onto `reads` (file `file`, device `device`): `out` stays null when the pack has none. An error
 /// when it has one this engine does not run.
-model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DsparkWeights>& out);
+model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DsparkWeights>& out,
+                          int head_rows = 0, const int32_t* keep_ids = nullptr);
 
 /// The device bytes a session's drafter holds of its own (its rings and its steps' scratch; 0 without a drafter), the shared
 /// tap and its full layers' caches aside.

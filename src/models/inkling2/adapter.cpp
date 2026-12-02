@@ -58,6 +58,14 @@ public:
             o.kv = args.next("--kv");
             return true;
         }
+        if (a == "--diag-l3-warm") {
+            o.diag_l3_warm = true;
+            return true;
+        }
+        if (a == "--diag-cpu-prefetch") {
+            o.diag_cpu_prefetch = true;
+            return true;
+        }
         return dspark_parse_flag(a, args, o);   // DSPARK HOOK
     }
 

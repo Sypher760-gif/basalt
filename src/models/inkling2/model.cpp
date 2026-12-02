@@ -12,7 +12,9 @@
 #include "basalt/log.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/kernels/hadamard.cuh"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/platform/system.hpp"
@@ -32,6 +34,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -239,6 +243,12 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     ldev_ = device_;
     fp8_ = req.kv == "fp8";
     nvfp4_ = req.kv == "nvfp4";
+    head_nvfp4_ = [&] {
+        const char* env = std::getenv("BASALT_HEAD_NVFP4");
+        return env && env[0] && std::strcmp(env, "0") != 0 &&
+               kernels::nvfp4p::fits((int64_t) (pack_.geo.n_vocab & ~127), pack_.geo.n_embd);
+    }();
+    head_hadamard_ = head_nvfp4_ ? kernels::parse_hadamard_env(std::getenv("BASALT_HEAD_HADAMARD"), 128) : 0;
     const Geometry& g = pack_.geo;
     desc_.arch = "inkling2";
     desc_.n_layers = g.n_layers;
@@ -278,18 +288,88 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         it.host = reinterpret_cast<uint8_t*>(embd_host_);
         reads.add(it);
     }
-    // the head: the pack's BF16 rows rounded to Q8_0 as they load
+    // optional lossless output-head vocab trim (BASALT_HEAD_TRIM=<keep_list_path> or "1")
+    head_rows_ = (int64_t) n_vocab;
+    head_keep_d_ = nullptr;
+    head_keep_host_.clear();
+    if (const char* env = std::getenv("BASALT_HEAD_TRIM"); env && env[0] && std::strcmp(env, "0") != 0) {
+        std::filesystem::path kp;
+        if (std::strcmp(env, "1") == 0) {
+            const std::filesystem::path pdir = std::filesystem::path(path).parent_path();
+            const std::filesystem::path cands[] = {
+                pdir / "inkling2-vocab-keep.txt",
+                pdir.parent_path() / "inkling2-vocab-keep.txt",
+            };
+            for (const auto& c : cands) {
+                if (std::filesystem::is_regular_file(c)) { kp = c; break; }
+            }
+        } else {
+            kp = std::filesystem::path(env);
+        }
+        std::ifstream kf(kp);
+        if (!kf) return fail("BASALT_HEAD_TRIM: cannot open keep list " + kp.string());
+        std::vector<int32_t> keep;
+        keep.reserve(n_vocab);
+        int64_t val = 0, prev = -1;
+        while (kf >> val) {
+            if (val <= prev || val < 0 || (uint64_t) val >= n_vocab)
+                return fail("BASALT_HEAD_TRIM: keep list is not strictly ascending within [0, n_vocab)");
+            keep.push_back((int32_t) val);
+            prev = val;
+        }
+        if (keep.empty() || (uint64_t) keep.size() >= n_vocab)
+            return fail("BASALT_HEAD_TRIM: keep list must contain between 1 and n_vocab-1 ids");
+        head_rows_ = (int64_t) keep.size();
+        head_keep_d_ = reinterpret_cast<int32_t*>(device_buf((uint64_t) head_rows_ * sizeof(int32_t)));
+        if (!head_keep_d_) return fail("out of device memory for trimmed vocab map");
+        if (basalt::core::device_copy(head_keep_d_, keep.data(), (size_t) head_rows_ * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+            return fail("failed to upload trimmed vocab map");
+        head_keep_host_ = std::move(keep);
+        if (head_nvfp4_) {
+            head_nvfp4_ = kernels::nvfp4p::fits((int64_t) ((uint64_t) head_rows_ & ~127ull), pack_.geo.n_embd);
+            if (!head_nvfp4_) head_hadamard_ = 0;
+        }
+    }
+    const uint64_t n_head_rows = (uint64_t) head_rows_;
+    // the head: the pack's BF16 rows rounded to Q8_0 as they load (compacted if BASALT_HEAD_TRIM, and to NVFP4_PLANES if BASALT_HEAD_NVFP4=1)
     {
         const TensorRef* t = pack_.find("output.weight");
         if (!t || t->type != kTypeBF16 || t->bytes != n_vocab * n_embd * 2) return fail("output.weight is not BF16 [n_embd][n_vocab]");
-        if (!(head_ = device_buf(n_vocab * kQ8Row))) return fail("out of device memory loading the head");
         core::LoadItem it;
         it.file = file;
         it.off = t->offset;
         it.bytes = t->bytes;
-        it.dev = head_;
-        it.device = device_;
         it.conv = core::Conv::Bf16ToQ8_0;
+        if (head_nvfp4_) {
+            head_fp4_rows_ = (int64_t) (n_head_rows & ~127ull);
+            const uint64_t rem = n_head_rows - (uint64_t) head_fp4_rows_;
+            const uint64_t hb = kernels::nvfp4p::bytes(head_fp4_rows_, (int64_t) n_embd);
+            if (!(head_ = device_buf(hb)) || !(head_fp4_scale_ = reinterpret_cast<float*>(device_buf(sizeof(float)))))
+                return fail("out of device memory loading the NVFP4 head");
+            if (rem > 0) {
+                if (!(head_tail_ = reinterpret_cast<uint16_t*>(device_buf(rem * n_embd * 2))))
+                    return fail("out of device memory loading the BF16 head tail");
+                if (!head_trimmed()) {
+                    core::LoadItem ti;
+                    ti.file = file;
+                    ti.off = t->offset + (uint64_t) head_fp4_rows_ * n_embd * 2;
+                    ti.bytes = rem * n_embd * 2;
+                    ti.dev = head_tail_;
+                    ti.device = device_;
+                    reads.add(ti);
+                }
+            }
+            head_q8_host_.resize(n_vocab * kQ8Row);
+            it.host = head_q8_host_.data();
+        } else if (head_trimmed()) {
+            if (!(head_ = device_buf(n_head_rows * kQ8Row))) return fail("out of device memory loading the trimmed head");
+            head_q8_host_.resize(n_vocab * kQ8Row);
+            it.host = head_q8_host_.data();
+        } else {
+            if (!(head_ = device_buf(n_vocab * kQ8Row))) return fail("out of device memory loading the head");
+            it.dev = head_;
+            it.device = device_;
+        }
         reads.add(it);
     }
     if (!(embed_norm_ = small("token_embd_norm.weight", n_embd, reads, file, err)) ||
@@ -297,7 +377,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         !(output_query_ = small("output_res_query.weight", n_embd, reads, file, err)))
         return fail(err);
 
-    uint64_t dense = n_vocab * kQ8Row, experts = 0;
+    uint64_t dense = head_nvfp4_
+                         ? (kernels::nvfp4p::bytes(head_fp4_rows_, (int64_t) n_embd) +
+                            (n_head_rows - (uint64_t) head_fp4_rows_) * n_embd * 2 + sizeof(float))
+                         : (n_head_rows * kQ8Row);
+    uint64_t experts = 0;
     layers_.assign((size_t) g.n_layers, LayerWeights{});
     // two cards (gpu-mode split): the layer split's cut from the shares (model/multi_gpu.hpp)
     if (req.gpus.mode == program::GpuMode::Split)
@@ -434,7 +518,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     nvfp4_ = req.kv == "nvfp4";
     // DSPARK HOOK: the drafter's weights (none with --spec 1), before the context is sized from what the weights leave
     if (req.spec >= 2)
-        if (model::Result r = dspark_plan(pack_, reads, file, device_, dspark_); !r.ok()) return r;
+        if (model::Result r = dspark_plan(pack_, reads, file, device_, dspark_, (int) head_rows_, head_keep_d_); !r.ok()) return r;
 
     // [vision] the image encoder staged before the context is sized; it keeps none of the card: a request's pictures borrow
     // their region from the experts (lend_room) and give it back (refill). What staging leaves on the card (the encoder's
@@ -476,7 +560,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         };
         // a pool of `positions` positions of one session (its granules rounded as `round` says)
         const auto one_on = [&](int c, int64_t positions, uint64_t round) {
-            return pool_bytes(g, positions, fp8_, int8_, nvfp4_, round, cut_, c) + (c == 0 && dspark_ ? dspark_pool_bytes(pack_, positions, round, int8_) : 0);
+            return pool_bytes(g, positions, fp8_, int8_, nvfp4_, round, cut_, c) + (c == 0 && dspark_ ? dspark_pool_bytes(pack_, positions, round, int8_ || nvfp4_) : 0);
         };
         // the least pool: one session at the whole context with its rings (the pool takes what is left after the experts, and
         // the card's idle room holds expert copies that give way as caches grow; a conversation beyond the pool waits for room
@@ -1016,19 +1100,111 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         }
         cudaSetDevice(device_);
     }
-    if (dspark_)   // DSPARK HOOK: the drafter's head folds, once the reads have landed
-        if (model::Result r = dspark_->finish(head_, embd_dev_, embed_norm_, nullptr); !r.ok()) return r;
-    {   // Repack lm_head from Q8_0 blocks to aligned q8_planes in-place (zero extra persistent VRAM).
-        const int64_t V = pack_.geo.n_vocab, E = pack_.geo.n_embd;
-        const size_t head_b = (size_t) V * (size_t) (E / 32 * 34);
+    if (head_trimmed()) {
+        const size_t q8_row = (size_t) pack_.geo.n_embd / 32 * 34;
+        uint8_t* dst = head_q8_host_.data();
+        for (int64_t i = 0; i < head_rows_; ++i) {
+            const int64_t src_i = head_keep_host_[(size_t) i];
+            if (src_i != i) std::memcpy(dst + (size_t) i * q8_row, dst + (size_t) src_i * q8_row, q8_row);
+        }
+        std::vector<int32_t>().swap(head_keep_host_);
+    }
+    if (head_nvfp4_) {
+        const int64_t V = head_rows_, E = pack_.geo.n_embd;
+        const size_t q8_row = (size_t) (E / 32 * 34);
+        const size_t head_b = (size_t) V * q8_row;
         cudaSetDevice(device_);
         void* tmp = nullptr;
         if (cudaMalloc(&tmp, head_b) != cudaSuccess)
-            return {model::Status::Error, "inkling2: out of device memory converting lm_head to q8_planes"};
-        kernels::wgemm::q8_planes(head_, V, E, tmp, nullptr);
-        basalt::core::device_copy(head_, tmp, head_b, cudaMemcpyDeviceToDevice);
+            return {model::Status::Error, "inkling2: out of device memory converting lm_head to NVFP4 planes"};
+        basalt::core::device_copy(tmp, head_q8_host_.data(), head_b, cudaMemcpyHostToDevice);
+        if (head_trimmed() && V > head_fp4_rows_) {
+            // Dequantize the small (<128 rows) trimmed tail from Q8_0 to BF16 for the tail GEMM.
+            auto f16_to_f32 = [](uint16_t h) -> float {
+                uint32_t s = (uint32_t) (h & 0x8000u) << 16;
+                uint32_t e = (h >> 10) & 0x1fu;
+                uint32_t m = h & 0x3ffu;
+                uint32_t f = 0;
+                if (e == 0) {
+                    if (m != 0) {
+                        int sh = 0;
+                        while ((m & 0x400u) == 0) { m <<= 1; ++sh; }
+                        m &= 0x3ffu;
+                        f = s | ((uint32_t) (112 - sh) << 23) | (m << 13);
+                    } else f = s;
+                } else if (e == 31) {
+                    f = s | 0x7f800000u | (m << 13);
+                } else {
+                    f = s | ((e + 112u) << 23) | (m << 13);
+                }
+                float out;
+                std::memcpy(&out, &f, 4);
+                return out;
+            };
+            const int64_t rem = V - head_fp4_rows_;
+            std::vector<uint16_t> tail_bf16((size_t) rem * (size_t) E);
+            for (int64_t r = 0; r < rem; ++r) {
+                const uint8_t* row = head_q8_host_.data() + (size_t) (head_fp4_rows_ + r) * q8_row;
+                for (int64_t b = 0; b < E / 32; ++b) {
+                    uint16_t dh;
+                    std::memcpy(&dh, row + (size_t) b * 34, 2);
+                    const float d = f16_to_f32(dh);
+                    for (int j = 0; j < 32; ++j) {
+                        const float v = d * (float) (int8_t) row[(size_t) b * 34 + 2 + j];
+                        uint32_t u;
+                        std::memcpy(&u, &v, 4);
+                        u += 0x7fffu + ((u >> 16) & 1u);
+                        tail_bf16[(size_t) r * (size_t) E + (size_t) b * 32 + (size_t) j] = (uint16_t) (u >> 16);
+                    }
+                }
+            }
+            basalt::core::device_copy(head_tail_, tail_bf16.data(), tail_bf16.size() * 2, cudaMemcpyHostToDevice);
+        }
+        std::vector<uint8_t>().swap(head_q8_host_);
+        if (dspark_) {
+            if (model::Result r = dspark_->finish(tmp, embd_dev_, embed_norm_, nullptr); !r.ok()) {
+                cudaFree(tmp);
+                return r;
+            }
+        }
+        kernels::nvfp4p::from_q8_hadamard(tmp, head_fp4_rows_, E, head_hadamard_, head_, head_fp4_scale_, nullptr);
+        if (head_hadamard_ > 0 && V > head_fp4_rows_)
+            kernels::nvfp4p::hadamard_bf16_rows(head_tail_, V - head_fp4_rows_, E, head_hadamard_, nullptr);
         cudaDeviceSynchronize();
         cudaFree(tmp);
+        if (dspark_) dspark_->set_head_nvfp4(head_, head_fp4_scale_, head_fp4_rows_, head_tail_, head_hadamard_);
+        const std::string htag = head_hadamard_ > 0 ? ("+H" + std::to_string(head_hadamard_)) : "(RTN)";
+        basalt::log::info("basalt inkling2", "lm_head: NVFP4 planes %s (%lld rows%s, %.0f MiB + %lld BF16 tail rows vs %.0f MiB full Q8_0)",
+                          htag.c_str(), (long long) head_fp4_rows_, head_trimmed() ? " trimmed" : "",
+                          (double) kernels::nvfp4p::bytes(head_fp4_rows_, E) / (double) kMiB,
+                          (long long) (V - head_fp4_rows_),
+                          (double) ((size_t) pack_.geo.n_vocab * q8_row) / (double) kMiB);
+    } else {
+        const int64_t V = head_rows_, E = pack_.geo.n_embd;
+        const size_t q8_row = (size_t) (E / 32 * 34);
+        const size_t head_b = (size_t) V * q8_row;
+        if (head_trimmed()) {
+            cudaSetDevice(device_);
+            basalt::core::device_copy(head_, head_q8_host_.data(), head_b, cudaMemcpyHostToDevice);
+            std::vector<uint8_t>().swap(head_q8_host_);
+            const double full_mib = (double) ((size_t) pack_.geo.n_vocab * q8_row) / (double) kMiB;
+            const double trim_mib = (double) head_b / (double) kMiB;
+            basalt::log::info("basalt inkling2", "lm_head: trimmed Q8_0 (%lld/%d rows, -%.1f%%, %.0f MiB vs %.0f MiB full, +DSpark screen/fold trimmed)",
+                              (long long) V, pack_.geo.n_vocab, 100.0 * (1.0 - (double) V / (double) pack_.geo.n_vocab),
+                              trim_mib, full_mib);
+        }
+        if (dspark_)   // DSPARK HOOK: the drafter's head folds, once the reads have landed
+            if (model::Result r = dspark_->finish(head_, embd_dev_, embed_norm_, nullptr); !r.ok()) return r;
+        {   // Repack lm_head from Q8_0 blocks to aligned q8_planes in-place (zero extra persistent VRAM).
+            cudaSetDevice(device_);
+            void* tmp = nullptr;
+            if (cudaMalloc(&tmp, head_b) != cudaSuccess)
+                return {model::Status::Error, "inkling2: out of device memory converting lm_head to q8_planes"};
+            kernels::wgemm::q8_planes(head_, V, E, tmp, nullptr);
+            basalt::core::device_copy(head_, tmp, head_b, cudaMemcpyDeviceToDevice);
+            cudaDeviceSynchronize();
+            cudaFree(tmp);
+        }
     }
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
@@ -1182,6 +1358,36 @@ bool InklingModel::publish_copy(size_t pair, const void* ptr) {
 uint64_t InklingModel::promote(uint64_t keep_free) {
     if (copies_retired_ || wedged() || (size_t) promoted() == spill_.ram.size()) return 0;
     return promote_pairs(by_score_desc(heat_, copy_candidates()), keep_free + late_room());
+}
+
+uint64_t InklingModel::promote_warm(uint64_t keep_free) {
+    if (copies_retired_ || wedged() || (size_t) promoted() == spill_.ram.size()) return 0;
+    return promote_pairs(by_score_desc(heat_, copy_candidates()), keep_free);
+}
+
+bool InklingModel::reclaim_room(uint64_t keep_free, bool warm, const std::string& where) {
+    static const bool disabled = [] {
+        const char* env = std::getenv("BASALT_NO_RECLAIM");
+        return env && env[0] && std::strcmp(env, "0") != 0;
+    }();
+    if (disabled || !copies() || lent_ || copies_retired_ || wedged() || (size_t) promoted() >= spill_.ram.size())
+        return false;
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return false;
+    // Once warmup graphs are captured (warm == true), kLateRoom is no longer needed; leave a small hysteresis
+    // band so minor WDDM fluctuations do not trigger frequent 1-expert promotions.
+    constexpr uint64_t kReclaimHysteresis = 32 * kMiB;
+    const uint64_t floor_b = keep_free + (warm ? 0 : late_room());
+    if (free_b < floor_b + kReclaimHysteresis) return false;
+    sync_room();
+    const int64_t before = card_copies();
+    const uint64_t moved = promote_warm(floor_b);
+    note_shortage(where);
+    if (moved > 0 || wedged()) {
+        log_copy_change(where.c_str(), before);
+        return true;
+    }
+    return false;
 }
 
 uint64_t InklingModel::copy_room_wanted(uint64_t keep_free) const {

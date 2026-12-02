@@ -29,6 +29,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
@@ -96,10 +97,11 @@ struct Scratch {
     float *mix_ = nullptr, *msg_ = nullptr, *ctrl_scr_ = nullptr, *nrm_ = nullptr, *y_ = nullptr;
     float *q_ = nullptr, *r_ = nullptr, *sink_ = nullptr, *o_ = nullptr, *resid_ = nullptr, *fin_ = nullptr;
     void* att_scr_ = nullptr;
-    void* xq_[3] = {};                       // the products' q8_1 inputs of the hidden width
+    void* xq_[3] = {};                       // the products' q8_1 (or bf16 for head_nvfp4) inputs of the hidden width
     float* deq_[3] = {};                     // the same inputs dequantized to fp32, for a BF16 trunk's projections
     void* xh_ = nullptr;                     // the MLP input as the experts' activation rows
     void* xo_ = nullptr;                     // the output projection's
+    bk::wgemm::Workspace wgemm_ws_;          // split-K workspace for NVFP4/BF16 LM head
     float *rlog_ = nullptr, *rw_ = nullptr;
     int32_t* ids_ = nullptr;
     unsigned long long* ex_ptr_ = nullptr;
@@ -114,6 +116,7 @@ struct Scratch {
     uint32_t* fl_sink_ = nullptr;               // the projection fill's keep-alive word
     float* lp_ = nullptr;                       // the log probabilities' scratch
     float* blog_ = nullptr;                     // a batch window's logits, every row, before each session takes its own
+    float* blog_compact_ = nullptr;             // compact [R][head_rows] logits when LM head is vocab-trimmed
     int32_t *io_d_ = nullptr, *tok_d_ = nullptr, *pos_d_ = nullptr;   // a call's tokens, positions, and segment table
     const bk::WindowSegs* at_d_ = nullptr;
     static constexpr int kGuessExperts = 8;     // the experts a window's guess requests a visit (rows x kGuessExperts / rows)
@@ -205,6 +208,40 @@ struct Shared {
         x.o_ = f(R * E); x.resid_ = f(R * E); x.fin_ = f(R * E);
         x.att_scr_ = alloc(attention_decode_scratch(max_rows, std::max<int64_t>(ctx, g.window)));
         for (void*& q : x.xq_) q = alloc(bk::native_q8_1_bytes((int) E, max_rows));
+        if (m.head_nvfp4()) {
+            const size_t q0_b = std::max(bk::native_q8_1_bytes((int) E, max_rows),
+                                         (size_t) std::max(max_rows, bk::wgemm::kRows) * (size_t) E * 2);
+            cudaFree(x.xq_[0]);
+            bufs.pop_back();
+            x.xq_[0] = alloc(q0_b);
+            size_t pf = 0, tn = 0;
+            {
+                bk::wgemm::Call c{};
+                c.fmt = bk::wgemm::Format::Nvfp4;
+                c.K = E;
+                c.n = 1;
+                c.m[0].rows = m.head_fp4_rows();
+                bk::wgemm::workspace_need(c, pf, tn);
+            }
+            if (m.head_rows() > m.head_fp4_rows()) {
+                bk::wgemm::Call ct{};
+                ct.fmt = bk::wgemm::Format::Bf16;
+                ct.K = E;
+                ct.n = 1;
+                ct.m[0].rows = m.head_rows() - m.head_fp4_rows();
+                size_t f_n = 0, t_n = 0;
+                bk::wgemm::workspace_need(ct, f_n, t_n);
+                pf = std::max(pf, f_n);
+                tn = std::max(tn, t_n);
+            }
+            x.wgemm_ws_.partial_floats = pf;
+            x.wgemm_ws_.tickets_n = tn;
+            if (pf) x.wgemm_ws_.partial = f((int64_t) pf);
+            if (tn) {
+                x.wgemm_ws_.tickets = (int32_t*) alloc(tn * 4);
+                if (x.wgemm_ws_.tickets) cudaMemset(x.wgemm_ws_.tickets, 0, tn * 4);
+            }
+        }
         for (float*& d : x.deq_) d = f(R * E);
         x.xh_ = alloc((size_t) R * E * 2);
         x.xo_ = alloc(bk::native_q8_1_bytes(kOutRows, max_rows));
@@ -228,6 +265,7 @@ struct Shared {
         x.fl_sink_ = (uint32_t*) alloc(4);
         x.lp_ = f((int64_t) bk::row_logprobs_scratch_floats(max_rows, g.n_vocab) + R * (bk::kLogprobStride + 1));
         x.blog_ = f(R * (int64_t) g.n_vocab);
+        x.blog_compact_ = m.head_trimmed() ? f(R * m.head_rows()) : nullptr;
         x.io_d_ = (int32_t*) alloc((size_t) (2 * R + kSegWords) * 4);
         x.tok_d_ = x.io_d_;
         x.pos_d_ = x.io_d_ + R;
@@ -515,7 +553,7 @@ public:
             return false;
         }
         if (!dspark_.init(m_.dspark(), g_, m_.context(), call_rows, sh_->tap, m_.flags().diag_dump,   // DSPARK HOOKS
-                          m_.cache_int8(), err))
+                          m_.cache_int8() || m_.cache_nvfp4(), err))
             return false;
         count_backed();
         // without the pool the caches back the whole context at start, held; with it nothing until a conversation comes
@@ -587,6 +625,12 @@ public:
         }
         if (const model::Result done = end_call("the window failed"); !done.ok()) return done;
         stale_ = false;
+        if (heat_tally_ && !warm_reclaimed_ && graphs_.size() > 0 && m_.copies() && sh_.use_count() == 1) {
+            warm_reclaimed_ = true;
+            if (!settle_hits()) return wedged();
+            m_.reclaim_room(m_.held_free(m_.elastic_keep()), true, "reclaim warmup");
+            if (m_.wedged()) return wedged();
+        }
         if (heat_tally_ && !m_.submit_loan(r.pos + kLoanLagRows)) return wedged();
         return {};
     }
@@ -976,9 +1020,7 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (m_.wedged()) return wedged();
         DsDrawMeta dm{};
-        const bool narrow = has_sampling_ &&
-                            bk::sampler_list_len(sampling_.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
-        if (narrow && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts) {
+        if (has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts) {
             dm.anchor = anchor;
             dm.pos = (int32_t) pos;
             dm.top_k = sampling_.top_k;
@@ -1819,7 +1861,7 @@ private:
             basalt::kernels::moe_plan(ids, rows, g_.n_used, g_.n_expert, w.blob_table, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_, k.stream,
                      k.ex_tally + (size_t) l * g_.n_expert, k.rec_blobs + (size_t) vi * kAheadExperts, k.rec_n + vi);
         }
-        if (on_cpu) sh_->cpu->start(l, rows, ids, k.stream);
+        if (on_cpu) sh_->cpu->start(l, vi, rows, ids, k.stream);
         ExpertCall ec;
         ec.L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
         ec.L.gate_softcap = g_.gate_softcap;
@@ -2178,7 +2220,12 @@ private:
         hn.st.s[hn.st.n++] = buf(walk_.final_hid) + (size_t) first * E;
         hn.queries = m_.output_query();
         hn.norm[0] = m_.output_norm();
-        hn.q8[0] = xq_[0];
+        if (m_.head_nvfp4()) {
+            hn.bf16[0] = reinterpret_cast<uint16_t*>(xq_[0]);
+            hn.bf16_hadamard = m_.head_hadamard();
+        } else {
+            hn.q8[0] = xq_[0];
+        }
         hn.norm_out = tapped ? dspark_.tap(kDsTargets - 1) : fin_;
         hn.eps = g_.rms_eps;
         mix_norm(hn, 1, n_fin, stream_);
@@ -2206,10 +2253,38 @@ private:
             }
         }
         if (head <= 0) return;
-        const size_t q8_row = (size_t) E / 32 * 36;   // the head's rows' q8_1 blocks follow the rows before them
-        float* lg = blog_;                            // solo and batch both write into shared blog_
-        bk::native_q8_planes_mmvq(m_.head(), (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row, lg, E, g_.n_vocab, head,
-                             stream_, g_.logit_softcap);
+        const bool trimmed = m_.head_trimmed();
+        const int64_t Vh = m_.head_rows();
+        float* lg = trimmed ? blog_compact_ : blog_;  // solo and batch both write into shared blog_ (or compact buffer before scatter)
+        if (m_.head_nvfp4()) {
+            const uint16_t* act = reinterpret_cast<const uint16_t*>(xq_[0]) + (size_t) (rows - head - first) * (size_t) E;
+            const int64_t fp4_r = m_.head_fp4_rows();
+            const int64_t rem_r = Vh - fp4_r;
+            for (int off = 0; off < head; off += bk::wgemm::kRows) {
+                const int n_r = std::min(head - off, bk::wgemm::kRows);
+                bk::wgemm::Call ch{};
+                ch.fmt = bk::wgemm::Format::Nvfp4;
+                ch.K = E;
+                ch.n = 1;
+                ch.m[0] = {m_.head(), fp4_r, m_.head_fp4_scale(), lg + (size_t) off * (size_t) Vh, Vh};
+                bk::wgemm::gemm(ch, act + (size_t) off * (size_t) E, n_r, wgemm_ws_, stream_);
+                if (rem_r > 0) {
+                    bk::wgemm::Call ct{};
+                    ct.fmt = bk::wgemm::Format::Bf16;
+                    ct.K = E;
+                    ct.n = 1;
+                    ct.m[0] = {reinterpret_cast<const uint8_t*>(m_.head_tail()), rem_r, nullptr,
+                               lg + (size_t) off * (size_t) Vh + fp4_r, Vh};
+                    bk::wgemm::gemm(ct, act + (size_t) off * (size_t) E, n_r, wgemm_ws_, stream_);
+                }
+            }
+            if (g_.logit_softcap > 0.f) softcap(lg, head, Vh, Vh, g_.logit_softcap, stream_);
+        } else {
+            const size_t q8_row = (size_t) E / 32 * 36;   // the head's rows' q8_1 blocks follow the rows before them
+            bk::native_q8_planes_mmvq(m_.head(), (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row, lg, E, Vh, head,
+                                 stream_, g_.logit_softcap);
+        }
+        if (trimmed) scatter_trimmed_logits(blog_compact_, m_.head_keep_ids(), head, Vh, g_.n_vocab, blog_, stream_);
     }
 
     // Admission to the CPU experts' windows (CpuExperts::enter): held from before a call's first window until the sync
@@ -2348,9 +2423,7 @@ private:
         }
         sampling_ = sp;
         has_sampling_ = true;
-        // Drawn drafts verify exactly on the sampler's narrow lists; the wide path only takes them for a list of 64 or fewer
-        const bool narrow = bk::sampler_list_len(sp.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
-        const int drawn_n = (narrow && r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
+        const int drawn_n = (r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
                                 ? dspark_.drawn_prefix(r.tokens + 1, rows - 1)
                                 : 0;
         if (drawn_n > 0) {
@@ -2440,6 +2513,7 @@ private:
     int history_len_ = 0;
     bk::SamplerParams sampling_;
     bool has_sampling_ = false;
+    bool warm_reclaimed_ = false;
     int head_rows_ = 0;
 };
 

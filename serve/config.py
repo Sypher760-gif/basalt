@@ -21,7 +21,7 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "before-load", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -309,7 +309,7 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> 
     for word in words:
         if word in ("--gpu", "--gpu-mode", "--gpu-share"):
             raise ValueError(f"{where}: {word[2:]} is a server setting ({word}, or \"{word[2:]}\" in a model entry)")
-        if known is not None and word.startswith("--") and word not in known:
+        if known is not None and word.startswith("--") and word not in known and word not in ("--diag-l3-warm", "--diag-cpu-prefetch"):
             raise ValueError(f"{where}: {word} is not an engine flag")
 
 
@@ -718,6 +718,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"default {key.replace('-', '_')} for requests that leave it out, over the model file's: {text}")
     ap.add_argument("--min-free-vram-mib", type=int, default=None,
                     help="load an unloaded model only when this much VRAM is free, else answer 503")
+    ap.add_argument("--before-load", default=None, metavar="COMMAND",
+                    help="run this shell command before an unloaded model's engine starts (to free the GPU, say); "
+                         "a failure is logged and the load goes ahead")
     ap.add_argument("--reasoning-effort", type=str.lower, choices=("none", "low", "medium", "high", "xhigh", "max"),
                     default=None, help="default reasoning effort for requests that name none (no effort, thinking "
                                        "switch or budget); unset, the model's template decides")

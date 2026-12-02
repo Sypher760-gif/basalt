@@ -6,7 +6,9 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/hadamard.cuh"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 
@@ -989,6 +991,160 @@ void test_kv_int8() {
     cudaFree(dkb); cudaFree(dvb); cudaFree(dq); cudaFree(dqn); cudaFree(dkn); cudaFree(dpos); cudaFree(dmeta); cudaFree(dqo);
 }
 
+// Verify DSpark associative rescore (dspark_combine_h / combine_h_batch + dspark_head_exact + dspark_head_pick)
+// stays mathematically aligned with Hadamard-rotated NVFP4 LM head + rotated BF16 tail + optional vocab trim keep_ids.
+void test_head_hadamard_nvfp4() {
+    const int B_batch = 3, R = 2;
+    const int64_t V = 4150;          // 4096 NVFP4 rows + 54 BF16 tail rows (exercises split body + tail)
+    const int64_t fp4_rows = V & ~127;
+    const int64_t rem = V - fp4_rows;
+    const auto hd = randn((size_t) B_batch * R * E, 1.0f);
+    const auto lat = randn((size_t) B_batch * kDsRank, 0.7f);
+    const auto ow = bf16s(randn((size_t) E * kDsRank, 0.04f));
+    const auto ob = randn(E, 0.08f);
+    const auto head_q8 = q8_0_rows(V, E, 1.5e-4f, 991u);
+    std::vector<uint16_t> tail_bf16((size_t) rem * E);
+    for (int64_t r = 0; r < rem; ++r)
+        for (int c = 0; c < E; ++c)
+            tail_bf16[(size_t) r * E + c] = to_bf16((float) q8_value(head_q8.data(), E, fp4_rows + r, c));
+
+    // Exact unrotated FP64 reference h_eff and logits for batch slot 0, step 0
+    std::vector<double> h_eff_ref(E, 0.0);
+    for (int e = 0; e < E; ++e) {
+        double acc = 0.0;
+        for (int k = 0; k < kDsRank; ++k) acc += (double) from_bf16(ow[(size_t) e * kDsRank + k]) * (double) lat[k];
+        h_eff_ref[e] = acc + (double) hd[e] + (double) ob[e];
+    }
+    std::vector<double> ref_logits((size_t) V, 0.0);
+    for (int64_t v = 0; v < V; ++v) {
+        double dot = 0.0;
+        for (int e = 0; e < E; ++e) dot += q8_value(head_q8.data(), E, v, e) * h_eff_ref[e];
+        ref_logits[(size_t) v] = 30.0 * std::tanh(dot / 30.0);
+    }
+
+    float *d_hd = dev(hd), *d_lat = dev(lat), *d_ob = dev(ob);
+    uint16_t* d_ow = dev(ow);
+    uint8_t* d_head_q8 = dev(head_q8);
+    uint8_t* d_head_fp4 = zeros<uint8_t>(basalt::kernels::nvfp4p::bytes(fp4_rows, E));
+    float* d_head_sc = zeros<float>(1);
+    float* d_logits = zeros<float>((size_t) V);
+    const size_t qrow = basalt::kernels::native_q8_1_bytes(E, 1);
+    uint8_t* d_q_solo = zeros<uint8_t>(qrow);
+    uint8_t* d_q_batch = zeros<uint8_t>((size_t) B_batch * qrow);
+
+    // Build unrotated 2-bit screen from unrotated head_q8 (exact production sequence in model.cpp)
+    uint8_t* d_fold = zeros<uint8_t>((size_t) V * (kDsRank / 32 * 34));
+    float* d_fold_b = zeros<float>((size_t) V);
+    float* d_fold_bp = zeros<float>((size_t) dspark_screen_rows(V));
+    uint8_t* d_head_sc2 = zeros<uint8_t>(dspark_screen_bytes(E, V));
+    uint8_t* d_fold_sc2 = zeros<uint8_t>(dspark_screen_bytes(kDsRank, V));
+    dspark_fold(d_head_q8, V, d_ow, d_ob, d_fold, d_fold_b, nullptr);
+    dspark_screen_pack(d_head_q8, E, V, d_head_sc2, nullptr);
+    dspark_screen_pack(d_fold, kDsRank, V, d_fold_sc2, nullptr);
+    dspark_screen_order(d_fold_b, V, d_fold_bp, nullptr);
+
+    // Also test keep_ids (BASALT_HEAD_TRIM composition): compact row r -> real token id 2*r + 7
+    std::vector<int32_t> keep_ids((size_t) V);
+    for (int64_t r = 0; r < V; ++r) keep_ids[(size_t) r] = (int32_t) (2 * r + 7);
+    int32_t* d_keep = dev(keep_ids);
+    const auto w1 = bf16s(randn((size_t) (2 * V + 16) * kDsRank, 0.2f));
+    uint16_t* d_w1 = dev(w1);
+    uint16_t* d_w1_row = zeros<uint16_t>(kDsRank);
+    float* d_approx = zeros<float>((size_t) dspark_screen_rows(V));
+    uint8_t* d_hq = zeros<uint8_t>(qrow);
+    uint8_t* d_lq = zeros<uint8_t>(basalt::kernels::native_q8_1_bytes(kDsRank, 1));
+    uint8_t* d_scr = zeros<uint8_t>(dspark_head_scratch_bytes(V));
+    int32_t* d_prev = zeros<int32_t>(1);
+    int32_t* d_ids = zeros<int32_t>(kDsBlock);
+    float* d_conf = zeros<float>(kDsBlock);
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    basalt::kernels::native_quantize_q8_1(d_hd, d_hq, E, 1, st);
+    basalt::kernels::native_quantize_q8_1(d_lat, d_lq, kDsRank, 1, st);
+    cudaStreamSynchronize(st);
+
+    for (int H : {32, 64, 128}) {
+        // Rotate NVFP4 body and BF16 tail into the same H basis
+        basalt::kernels::nvfp4p::from_q8_hadamard(d_head_q8, fp4_rows, E, H, d_head_fp4, d_head_sc, nullptr);
+        uint16_t* d_tail = dev(tail_bf16);
+        basalt::kernels::nvfp4p::hadamard_bf16_rows(d_tail, rem, E, H, nullptr);
+
+        // 1. combine_h solo == batch and matches CPU H(h_eff)
+        dspark_combine_h_batch(d_hd, d_lat, d_ow, d_ob, 0, R, B_batch, d_q_batch, nullptr, H);
+        dspark_combine_h(d_hd, d_lat, d_ow, d_ob, d_q_solo, nullptr, H);
+        const auto h_solo = host(d_q_solo, qrow);
+        const auto h_batch = host(d_q_batch, (size_t) B_batch * qrow);
+        bool comb_ok = std::memcmp(h_solo.data(), h_batch.data(), qrow) == 0;
+        std::vector<double> h_rot = h_eff_ref;
+        basalt::kernels::hadamard_rows_cpu(h_rot.data(), 1, E, H);
+        for (int blk = 0; blk < E / 32; ++blk) {
+            __half dh;
+            std::memcpy(&dh, &h_solo[blk * 36], 2);
+            const float d1 = __half2float(dh);
+            for (int j = 0; j < 32; ++j) {
+                const float v1 = d1 * (float) (int8_t) h_solo[blk * 36 + 4 + j];
+                if (std::fabs((double) v1 - h_rot[blk * 32 + j]) > std::max(2.5 * (double) d1, 5e-4)) comb_ok = false;
+            }
+        }
+        char lbl[80];
+        std::snprintf(lbl, sizeof lbl, "dspark combine_h H_%d solo/batch == CPU", H);
+        check(lbl, comb_ok);
+
+        // 2. dspark_head_exact on split NVFP4 body + rotated BF16 tail
+        DsHead h{};
+        h.head = d_head_fp4;
+        h.head_fp4_scale = d_head_sc;
+        h.head_fp4_rows = fp4_rows;
+        h.head_tail = d_tail;
+        h.head_hadamard = H;
+        h.head_sc = d_head_sc2;
+        h.fold_sc = d_fold_sc2;
+        h.fold_bp = d_fold_bp;
+        h.n_vocab = V;
+        h.cap = 30.f;
+        dspark_head_exact(h, d_q_solo, nullptr, 0, d_logits, nullptr);
+        const auto got_l = host(d_logits, (size_t) V);
+        // Check NVFP4 body cosine/relL2
+        double eb = 0.0, rb = 0.0, nb = 0.0, db = 0.0;
+        for (int64_t v = 0; v < fp4_rows; ++v) {
+            eb += (got_l[(size_t) v] - ref_logits[(size_t) v]) * (got_l[(size_t) v] - ref_logits[(size_t) v]);
+            db += got_l[(size_t) v] * ref_logits[(size_t) v];
+            nb += (double) got_l[(size_t) v] * got_l[(size_t) v];
+            rb += ref_logits[(size_t) v] * ref_logits[(size_t) v];
+        }
+        const double cos_b = db / std::sqrt(nb * rb);
+        const double rel_b = std::sqrt(eb / rb);
+        std::snprintf(lbl, sizeof lbl, "dspark head_exact NVFP4+H_%d body (cos=%.5f rel=%.4f)", H, cos_b, rel_b);
+        check(lbl, cos_b > 0.985 && rel_b < 0.20);
+        // Check BF16 tail tight parity
+        std::vector<float> tail_got(got_l.begin() + fp4_rows, got_l.end());
+        std::vector<double> tail_ref(ref_logits.begin() + fp4_rows, ref_logits.end());
+        std::snprintf(lbl, sizeof lbl, "dspark head_exact BF16 tail H_%d", H);
+        report(lbl, tail_got, tail_ref, 2.5e-2);
+
+        // 3. dspark_head_pick with unrotated 2-bit screen + rotated exact rescore + keep_ids trim
+        h.keep_ids = d_keep;
+        dspark_head_base(h, d_hq, 1, d_approx, nullptr);
+        dspark_head_pick(h, d_hq, d_lq, d_approx, 0, d_scr, d_prev, d_ids, d_conf, d_w1, d_w1_row, nullptr,
+                         d_q_solo, nullptr, nullptr, nullptr);
+        const int32_t pick_tok = host(d_ids, 1)[0];
+        const int64_t best_row = (int64_t) (std::max_element(got_l.begin(), got_l.end()) - got_l.begin());
+        const int32_t expected_tok = keep_ids[(size_t) best_row];
+        std::snprintf(lbl, sizeof lbl, "dspark head_pick NVFP4+H_%d+trim == exact argmax", H);
+        check(lbl, pick_tok == expected_tok);
+
+        cudaFree(d_tail);
+    }
+
+    cudaStreamDestroy(st);
+    cudaFree(d_hd); cudaFree(d_lat); cudaFree(d_ob); cudaFree(d_ow);
+    cudaFree(d_head_q8); cudaFree(d_head_fp4); cudaFree(d_head_sc); cudaFree(d_logits);
+    cudaFree(d_q_solo); cudaFree(d_q_batch);
+    cudaFree(d_fold); cudaFree(d_fold_b); cudaFree(d_fold_bp); cudaFree(d_head_sc2); cudaFree(d_fold_sc2);
+    cudaFree(d_keep); cudaFree(d_w1); cudaFree(d_w1_row); cudaFree(d_approx);
+    cudaFree(d_hq); cudaFree(d_lq); cudaFree(d_scr); cudaFree(d_prev); cudaFree(d_ids); cudaFree(d_conf);
+}
+
 }  // namespace
 
 int main() {
@@ -1008,6 +1164,12 @@ int main() {
     test_combine_h();
     test_head_base_batch();
     test_kv_int8();
+    try {
+        test_head_hadamard_nvfp4();
+    } catch (const std::exception& e) {
+        std::printf("test_head_hadamard_nvfp4 EXCEPTION: %s\n", e.what());
+        ++failures;
+    }
     std::printf("inkling2_dspark_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

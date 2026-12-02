@@ -75,6 +75,13 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         o.batch = 0;
         o.batch_auto = false;
     }
+    // On a spilled Inkling 2 card (< 20 GiB VRAM), 64 auto-batch slots steal ~2.5 GiB of hot expert VRAM and
+    // disable single-session prompt loan and elastic rebalancing; serve single-slot unless --batch/--parallel/--max-running was given.
+    if (o.batch_auto && adapter != nullptr && std::string(adapter->arch()) == "inkling2" &&
+        !gc.cards.empty() && gc.cards[0].info.vram > 0 && gc.cards[0].info.vram < (20ull << 30)) {
+        o.batch = 0;
+        o.batch_auto = false;
+    }
     int drv = 0, rt = 0;
     (void) cudaDriverGetVersion(&drv);
     (void) cudaRuntimeGetVersion(&rt);

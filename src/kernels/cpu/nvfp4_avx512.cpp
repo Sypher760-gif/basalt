@@ -125,7 +125,7 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const block_q8_0* cons
 
 template <int NT>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, const SwiGlu& glu,
-             const void* const* act, float* const* ff, int r0, int r1) {
+             const void* const* act, float* const* ff, int r0, int r1, bool prefetch) {
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int nb = n / QK_NVFP4;
@@ -133,6 +133,11 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
     token_scales<NT>(y, nb, dv);
     float res[2][kMaxT];
     for (int r = r0; r < r1; ++r) {
+        if (prefetch && r + 2 < r1) {
+            const uint8_t* next = blob + (size_t) (r + 2) * gu_row;
+            platform::prefetch(next);
+            platform::prefetch(next + up_off);
+        }
         const block_nvfp4* w[2] = {(const block_nvfp4*) (blob + (size_t) r * gu_row),
                                    (const block_nvfp4*) (blob + up_off + (size_t) r * gu_row)};
         rows_dot<2, NT>(w, nb, y, dv, res);
@@ -144,7 +149,7 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
 
 template <int NT>
 void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void* const* act, float* const* out, int r0,
-               int r1) {
+               int r1, bool prefetch) {
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int nb = n / QK_NVFP4;
@@ -153,6 +158,11 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
     float res[2][kMaxT];
     int r = r0;
     for (; r + 2 <= r1; r += 2) {
+        if (prefetch && r + 4 < r1) {
+            const uint8_t* next = w0 + (size_t) (r + 4) * row_bytes;
+            platform::prefetch(next);
+            if (r + 5 < r1) platform::prefetch(next + row_bytes);
+        }
         const block_nvfp4* w[2] = {(const block_nvfp4*) (w0 + (size_t) r * row_bytes),
                                    (const block_nvfp4*) (w0 + (size_t) (r + 1) * row_bytes)};
         rows_dot<2, NT>(w, nb, y, dv, res);
@@ -175,39 +185,39 @@ bool nvfp4_512_fits(int n_embd, int n_ff) noexcept {
 }
 
 void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, const SwiGlu& glu,
-                       const void* const* act, int nt, float* const* ff, int r0, int r1) {
+                       const void* const* act, int nt, float* const* ff, int r0, int r1, bool prefetch) {
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
         const void* const* a = act + t0;
         float* const* o = ff + t0;
         switch (k) {
-            case 1: gu_rows<1>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
-            case 2: gu_rows<2>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
-            case 3: gu_rows<3>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
-            case 4: gu_rows<4>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
-            case 5: gu_rows<5>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
-            case 6: gu_rows<6>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
-            case 7: gu_rows<7>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
-            default: gu_rows<8>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1); break;
+            case 1: gu_rows<1>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1, prefetch); break;
+            case 2: gu_rows<2>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1, prefetch); break;
+            case 3: gu_rows<3>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1, prefetch); break;
+            case 4: gu_rows<4>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1, prefetch); break;
+            case 5: gu_rows<5>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1, prefetch); break;
+            case 6: gu_rows<6>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1, prefetch); break;
+            case 7: gu_rows<7>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1, prefetch); break;
+            default: gu_rows<8>(blob, gu_row, up_off, n, sg, su, glu, a, o, r0, r1, prefetch); break;
         }
     }
 }
 
 void nvfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, float sd, const void* const* act, int nt,
-                         float* const* out, int r0, int r1) {
+                         float* const* out, int r0, int r1, bool prefetch) {
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
         const void* const* a = act + t0;
         float* const* o = out + t0;
         switch (k) {
-            case 1: down_rows<1>(w, row_bytes, n, sd, a, o, r0, r1); break;
-            case 2: down_rows<2>(w, row_bytes, n, sd, a, o, r0, r1); break;
-            case 3: down_rows<3>(w, row_bytes, n, sd, a, o, r0, r1); break;
-            case 4: down_rows<4>(w, row_bytes, n, sd, a, o, r0, r1); break;
-            case 5: down_rows<5>(w, row_bytes, n, sd, a, o, r0, r1); break;
-            case 6: down_rows<6>(w, row_bytes, n, sd, a, o, r0, r1); break;
-            case 7: down_rows<7>(w, row_bytes, n, sd, a, o, r0, r1); break;
-            default: down_rows<8>(w, row_bytes, n, sd, a, o, r0, r1); break;
+            case 1: down_rows<1>(w, row_bytes, n, sd, a, o, r0, r1, prefetch); break;
+            case 2: down_rows<2>(w, row_bytes, n, sd, a, o, r0, r1, prefetch); break;
+            case 3: down_rows<3>(w, row_bytes, n, sd, a, o, r0, r1, prefetch); break;
+            case 4: down_rows<4>(w, row_bytes, n, sd, a, o, r0, r1, prefetch); break;
+            case 5: down_rows<5>(w, row_bytes, n, sd, a, o, r0, r1, prefetch); break;
+            case 6: down_rows<6>(w, row_bytes, n, sd, a, o, r0, r1, prefetch); break;
+            case 7: down_rows<7>(w, row_bytes, n, sd, a, o, r0, r1, prefetch); break;
+            default: down_rows<8>(w, row_bytes, n, sd, a, o, r0, r1, prefetch); break;
         }
     }
 }

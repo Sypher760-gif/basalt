@@ -34,7 +34,7 @@ public:
     void rows(int l, int rows, const float* input, cudaStream_t stream);
     /// After layer l's router, after rows: their choices [rows][n_used] to RAM, then the pool computes the pairs whose
     /// expert is in RAM.
-    void start(int l, int rows, const int32_t* ids, cudaStream_t stream);
+    void start(int l, int visit, int rows, const int32_t* ids, cudaStream_t stream);
     /// After the card's experts: once the pool is done, each RAM pair's row into `out` (row r * n_used + slot) and its lookup
     /// into `tally`.
     void finish(int l, int rows, const int32_t* ids, float* out, uint32_t* tally, cudaStream_t stream);

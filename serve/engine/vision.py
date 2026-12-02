@@ -345,11 +345,20 @@ class Vision:
                         del self.pinned[k]
                 self._evict()
 
+    def _ensure_dir(self) -> None:
+        """Recreate the scratch folder if an OS temp cleaner swept it, and drop vanished cache entries."""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        for k in [k for k, (p, _, _) in self.cache.items() if not p.exists()]:
+            _, _, size = self.cache.pop(k)
+            self.cache_bytes -= size
+            self.videos.pop(k, None)
+
     def _encode_video(self, data: bytes, opts: dict, pins: list[str]) -> tuple[Path, VideoRows]:
         """One video through ENCV, cached by its bytes and the sampling asked for."""
         words = " ".join(f"{k}={opts[k]!r}" if isinstance(opts[k], float) else f"{k}={opts[k]}" for k in sorted(opts))
         key = hashlib.sha256(data + b"\0" + words.encode()).hexdigest()[:32]
         with self.lock:
+            self._ensure_dir()
             self._pin(key, pins)
             if key in self.cache and key in self.videos:
                 return self.cache[key][0], self.videos[key]
@@ -404,6 +413,7 @@ class Vision:
     def _encode_one(self, data: bytes, pins: list[str]) -> tuple[Path, int, int]:
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
+            self._ensure_dir()
             self._pin(key, pins)
             if key in self.cache:
                 return self.cache[key]
@@ -536,6 +546,7 @@ class EngineVision(Vision):
             keys.append(key)
             datas[key] = data
         with self.lock:
+            self._ensure_dir()
             for k in keys:
                 self._pin(k, pins)
             todo = [k for k in dict.fromkeys(keys) if k not in self.cache]

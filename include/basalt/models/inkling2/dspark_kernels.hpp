@@ -76,6 +76,11 @@ struct DsHead {
     int64_t n_vocab = 0;
     float cap = 30.f;
     bool head_planes = false;
+    const float* head_fp4_scale = nullptr;   ///< non-null when head[0..head_fp4_rows) is NVFP4_PLANES
+    int64_t head_fp4_rows = 0;               ///< multiple of 128; rows [head_fp4_rows..n_vocab) live in BF16 head_tail
+    const uint16_t* head_tail = nullptr;
+    int head_hadamard = 0;                   ///< block-wise FHT size (0, 16, 32, 64, 128) applied to head + head_tail
+    const int32_t* keep_ids = nullptr;       ///< non-null when LM head is vocab-trimmed: compact row [0..n_vocab) -> real token id
 };
 
 /// The 2-bit copy of `n_rows` Q8_0 rows of n_in (kWidth or kDsRank) values, packed from the rows. The copy holds the rows
@@ -92,13 +97,14 @@ size_t dspark_head_scratch_bytes(int64_t n_vocab);
 /// hq (approx: kDsDrafts x dspark_screen_rows floats).
 void dspark_head_base(const DsHead& h, const void* hq, int rows, float* approx, void* stream);
 /// Combines a draft hidden row `hd_row` [kWidth] with the Markov head output projection `out_w` (BF16 [kWidth][kDsRank])
-/// times `latent` [kDsRank] plus `out_b` [kWidth], and quantizes the combined vector directly into Q8_1 `h_eff_q8` [kWidth].
+/// times `latent` [kDsRank] plus `out_b` [kWidth], optionally applies block-wise FHT of size `hadamard` (0, 16, 32, 64, 128)
+/// to match a Hadamard-rotated NVFP4 head, and quantizes directly into Q8_1 `h_eff_q8` [kWidth].
 /// Eliminates storing the persistent Q8_0 `fold` [n_vocab][kDsRank] table (40-52 MiB VRAM) via head.(h + out_w*lat + out_b).
 void dspark_combine_h(const float* hd_row, const float* latent, const uint16_t* out_w, const float* out_b,
-                      void* h_eff_q8, void* stream);
+                      void* h_eff_q8, void* stream, int hadamard = 0);
 
 void dspark_combine_h_batch(const float* hd, const float* latent, const uint16_t* out_w, const float* out_b,
-                            int step_i, int n_max, int count, void* h_eff_q8, void* stream);
+                            int step_i, int n_max, int count, void* h_eff_q8, void* stream, int hadamard = 0);
 
 /// Draft i (from 0): over hq's row i, the latent `latq` and approx (dspark_head_base's): ids[i] = *prev = the pick (the lowest
 /// row on a tie), conf[i] = its softmax probability (the rows not rescored at their approximate logits), w1_row = the pick's

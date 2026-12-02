@@ -1,6 +1,8 @@
 // src/kernels/cuda/nvfp4_planes.cu - see include/basalt/kernels/nvfp4_planes.hpp.
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/hadamard.cuh"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -134,6 +136,119 @@ void round_planes(V val, int64_t rows, int64_t K, void* planes, float* scale, cu
     const int64_t n = rows * (K / 16);
     to_planes_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(val, rows, K, scale, (uint8_t*) planes);
 }
+
+__device__ __forceinline__ uint32_t e2m1_rtne(float x) {
+    const float a = fabsf(x);
+    const uint32_t c = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3 : a <= 2.5f ? 4 : a < 3.5f ? 5 : a <= 5.0f ? 6 : 7;
+    return c | (x < 0.0f && c ? 8u : 0u);
+}
+
+// Loads 4 contiguous values starting at `row_off + c0` (aligned to 4 inside a single Q8_0 block of 32).
+__device__ __forceinline__ void load_q8_4(const uint8_t* blocks, int64_t row_off, int c0, float (&v)[4]) {
+    const int64_t idx = row_off + c0;
+    const uint8_t* blk = blocks + (idx / 32) * 34;
+    const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+    const int off = (int) (idx & 31);
+#pragma unroll
+    for (int u = 0; u < 4; ++u) v[u] = d * (float) (int8_t) blk[2 + off + u];
+}
+
+template <int B>
+__global__ void q8_hadamard_amax_kernel(const uint8_t* __restrict__ blocks, int64_t rows, int64_t K,
+                                        unsigned* __restrict__ amax) {
+    constexpr int kChunk = B == 128 ? 128 : 64;
+    constexpr int kLanes = kChunk / 4;
+    constexpr int kPerWarp = 32 / kLanes;
+    const int lane = threadIdx.x & 31;
+    const int sub_lane = lane & (kLanes - 1);
+    const int64_t nc = K / kChunk;
+    const int64_t total_chunks = rows * nc;
+    const int64_t loop_end = (total_chunks + kPerWarp - 1) & ~(int64_t) (kPerWarp - 1);
+    const int64_t chunks_per_block = blockDim.x / kLanes;
+    const int64_t stride = (int64_t) gridDim.x * chunks_per_block;
+    float m = 0.0f;
+    for (int64_t ci = (int64_t) blockIdx.x * chunks_per_block + (threadIdx.x / kLanes); ci < loop_end; ci += stride) {
+        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (ci < total_chunks) {
+            const int64_t r = ci / nc;
+            const int64_t c0 = (ci - r * nc) * kChunk;
+            load_q8_4(blocks, r * K, (int) (c0 + 4 * sub_lane), v);
+        }
+        hadamard_warp4<B>(v, lane);
+        if (ci < total_chunks) {
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) atomicMax(amax, __float_as_uint(m));
+}
+
+template <int B>
+__global__ void q8_hadamard_to_planes_kernel(const uint8_t* __restrict__ blocks, int64_t rows, int64_t K,
+                                             const float* __restrict__ scale, uint8_t* __restrict__ dst) {
+    constexpr int kChunk = B == 128 ? 128 : 64;
+    constexpr int kLanes = kChunk / 4;
+    const int lane = threadIdx.x & 31;
+    const int sub_lane = lane & (kLanes - 1);
+    const int64_t nc = K / kChunk;
+    const int64_t total_chunks = rows * nc;
+    const int64_t ci = (int64_t) blockIdx.x * (blockDim.x / kLanes) + (threadIdx.x / kLanes);
+    const int64_t warp_ci0 = ci & ~(int64_t) ((32 / kLanes) - 1);
+    if (warp_ci0 >= total_chunks) return;
+    const bool live = ci < total_chunks;
+    const int64_t r = live ? (ci / nc) : 0;
+    const int64_t c0 = live ? ((ci - r * nc) * kChunk) : 0;
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (live) load_q8_4(blocks, r * K, (int) (c0 + 4 * sub_lane), v);
+    hadamard_warp4<B>(v, lane);
+    const float gs = *scale;
+    float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    if (!live) return;
+    const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m / (6.0f * gs), __NV_SATFINITE, __NV_E4M3);
+    const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+    const float inv = sd > 0.0f ? 1.0f / (sd * gs) : 0.0f;
+    const uint32_t b0 = e2m1_rtne(v[0] * inv) | (e2m1_rtne(v[1] * inv) << 4);
+    const uint32_t b1 = e2m1_rtne(v[2] * inv) | (e2m1_rtne(v[3] * inv) << 4);
+    const uint16_t packed = (uint16_t) (b0 | (b1 << 8));
+    *reinterpret_cast<uint16_t*>(dst + r * (K / 2) + (c0 >> 1) + sub_lane * 2) = packed;
+    if ((sub_lane & 3) == 0) {
+        const int64_t g = (c0 >> 4) + (sub_lane >> 2);
+        dst[scale_offset(rows, K) + scale_index(r, g, K)] = (uint8_t) sb;
+    }
+}
+
+template <int B>
+__global__ void hadamard_bf16_rows_kernel(uint16_t* __restrict__ data, int64_t rows, int64_t K) {
+    constexpr int kChunk = B == 128 ? 128 : 64;
+    constexpr int kLanes = kChunk / 4;
+    const int lane = threadIdx.x & 31;
+    const int sub_lane = lane & (kLanes - 1);
+    const int64_t nc = K / kChunk;
+    const int64_t total_chunks = rows * nc;
+    const int64_t ci = (int64_t) blockIdx.x * (blockDim.x / kLanes) + (threadIdx.x / kLanes);
+    const int64_t warp_ci0 = ci & ~(int64_t) ((32 / kLanes) - 1);
+    if (warp_ci0 >= total_chunks) return;
+    const bool live = ci < total_chunks;
+    uint2* ptr = nullptr;
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (live) {
+        const int64_t r = ci / nc;
+        const int64_t c0 = (ci - r * nc) * kChunk;
+        ptr = reinterpret_cast<uint2*>(data + r * K + c0 + 4 * sub_lane);
+        const uint2 u = *ptr;
+        const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+        const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+        v[0] = p0.x; v[1] = p0.y; v[2] = p1.x; v[3] = p1.y;
+    }
+    hadamard_warp4<B>(v, lane);
+    if (!live) return;
+    const __nv_bfloat162 o0 = __floats2bfloat162_rn(v[0], v[1]);
+    const __nv_bfloat162 o1 = __floats2bfloat162_rn(v[2], v[3]);
+    *ptr = make_uint2(*reinterpret_cast<const unsigned*>(&o0), *reinterpret_cast<const unsigned*>(&o1));
+}
 }  // namespace
 
 void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* stream) {
@@ -180,6 +295,64 @@ void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K
         std::exit(1);
     }
     round_planes(F8Values{(const uint8_t*) codes, row_scales}, rows, K, planes, scale, (cudaStream_t) stream);
+}
+
+void from_q8_hadamard(const void* q8_blocks, int64_t rows, int64_t K, int hadamard, void* planes, float* scale, void* stream) {
+    if (hadamard == 0) {
+        from_q8(q8_blocks, rows, K, planes, scale, stream);
+        return;
+    }
+    if (!fits(rows, K) || !valid_hadamard_block(hadamard) || K % hadamard != 0) {
+        basalt::log::error("basalt", "nvfp4p::from_q8_hadamard: %lld x %lld, hadamard=%d", (long long) rows, (long long) K, hadamard);
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    unsigned* amax = reinterpret_cast<unsigned*>(scale);
+    cudaMemsetAsync(amax, 0, sizeof(unsigned), s);
+    auto run = [&]<int B>() {
+        constexpr int kChunk = B == 128 ? 128 : 64;
+        constexpr int kChunksPerBlock = 256 / (kChunk / 4);
+        const int64_t total_chunks = rows * (K / kChunk);
+        const unsigned grid_a = (unsigned) (total_chunks < 1024 * kChunksPerBlock ? (total_chunks + kChunksPerBlock - 1) / kChunksPerBlock : 1024);
+        q8_hadamard_amax_kernel<B><<<grid_a, 256, 0, s>>>((const uint8_t*) q8_blocks, rows, K, amax);
+        gs_kernel<<<1, 1, 0, s>>>(amax, scale);
+        const unsigned grid_q = (unsigned) ((total_chunks + kChunksPerBlock - 1) / kChunksPerBlock);
+        q8_hadamard_to_planes_kernel<B><<<grid_q, 256, 0, s>>>((const uint8_t*) q8_blocks, rows, K, scale, (uint8_t*) planes);
+    };
+    if (hadamard == 16) run.operator()<16>();
+    else if (hadamard == 32) run.operator()<32>();
+    else if (hadamard == 64) run.operator()<64>();
+    else run.operator()<128>();
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "nvfp4p::from_q8_hadamard: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void hadamard_bf16_rows(uint16_t* data, int64_t rows, int64_t K, int hadamard, void* stream) {
+    if (hadamard == 0 || rows <= 0) return;
+    if (!valid_hadamard_block(hadamard) || K <= 0 || K % 64 != 0 || K % hadamard != 0) {
+        basalt::log::error("basalt", "nvfp4p::hadamard_bf16_rows: %lld x %lld, hadamard=%d", (long long) rows, (long long) K, hadamard);
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    auto run = [&]<int B>() {
+        constexpr int kChunk = B == 128 ? 128 : 64;
+        constexpr int kChunksPerBlock = 256 / (kChunk / 4);
+        const int64_t total_chunks = rows * (K / kChunk);
+        const unsigned grid = (unsigned) ((total_chunks + kChunksPerBlock - 1) / kChunksPerBlock);
+        hadamard_bf16_rows_kernel<B><<<grid, 256, 0, s>>>(data, rows, K);
+    };
+    if (hadamard == 16) run.operator()<16>();
+    else if (hadamard == 32) run.operator()<32>();
+    else if (hadamard == 64) run.operator()<64>();
+    else run.operator()<128>();
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "nvfp4p::hadamard_bf16_rows: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 }  // namespace basalt::kernels::nvfp4p

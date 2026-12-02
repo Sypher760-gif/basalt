@@ -285,6 +285,8 @@ struct MixNorm {
     const float* queries = nullptr;
     const float* norm[3] = {};
     void* q8[3] = {};
+    uint16_t* bf16[3] = {};
+    int bf16_hadamard = 0;
     float* norm_out = nullptr;
     float eps = 1e-6f;
     float* mix_out = nullptr;
@@ -416,5 +418,7 @@ void experts_finish(const ExpertCall& e, const MoeFinish& f, int rows, void* str
 
 /// x = cap * tanh(x / cap) over rows of n values (row stride ld).
 void softcap(float* x, int rows, int n, int64_t ld, float cap, void* stream);
+/// Scatters compact vocab-trimmed logits [rows][K] via keep[K] into full vocab logits [rows][V], filling unkept entries with -inf.
+void scatter_trimmed_logits(const float* src, const int32_t* keep, int rows, int64_t K, int64_t V, float* dst, void* stream);
 
 }  // namespace basalt::models::inkling2

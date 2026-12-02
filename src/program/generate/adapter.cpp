@@ -452,6 +452,8 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
         lreq.draft_experts = o.draft_experts;
         lreq.diag_tier_frozen = o.diag_tier_frozen;
+        lreq.diag_l3_warm = o.diag_l3_warm;
+        lreq.diag_cpu_prefetch = o.diag_cpu_prefetch;
         lreq.kv = o.kv;
         lreq.ple_io = o.ple_io;
         lreq.rope = o.rope;

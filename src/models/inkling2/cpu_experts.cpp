@@ -2,6 +2,7 @@
 #include "models/inkling2/cpu_experts.hpp"
 
 #include "models/inkling2/cpu_expert_drain.hpp"
+#include "models/inkling2/spill_warm.hpp"
 
 #include "basalt/core/progress.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -9,6 +10,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "models/inkling2/model.hpp"
 
@@ -17,7 +19,6 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
@@ -74,6 +75,9 @@ struct CpuExperts::Impl {
     float* out_dev = nullptr;
     alignas(64) std::array<std::array<uint8_t, cpu::kNativeActBytes>, kBatchRows> acts;
     std::vector<cpu::ExpertJobMulti> jobs;         // [kBatchRows * k]
+    static constexpr size_t kWarmExperts = 2;
+    size_t warm_budget = 0;                        // 0 without single-cache warming
+    std::vector<std::array<const uint8_t*, kWarmExperts>> recent;   // [layer], stable pinned sources from the last CPU route
     std::vector<int> job_of;                       // [n_expert]: the expert's job in this call, -1: none
     std::thread server;                            // the doorbell's thread
     std::atomic<bool> stop{false}, napping{false};
@@ -122,6 +126,31 @@ struct CpuExperts::Impl {
     void peer_failed(const std::string& why) {
         basalt::log::error("basalt inkling2", "the second card failed: %s", why.c_str());
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
+    }
+
+    // Capture hints in router order. Card copy changes may make a hint unneeded, but never change its pinned bytes.
+    void remember(int layer, int n) {
+        if (!model->geo().looped(layer)) return;
+        auto& hints = recent[(size_t) layer];
+        hints.fill(nullptr);
+        size_t saved = 0;
+        for (int j = 0; j < n && saved < hints.size(); ++j) {
+            const uint8_t* blob = jobs[(size_t) j].blob;
+            if (std::find(hints.begin(), hints.end(), blob) == hints.end()) hints[saved++] = blob;
+        }
+    }
+
+    void warm_next(int visit) {
+        const int layer = next_spill_warm_layer(model->geo(), (size_t) visit);
+        if (layer < 0) return;
+        const auto& f = fmt[(size_t) layer];
+        size_t remaining = warm_budget;
+        for (const uint8_t* blob : recent[(size_t) layer]) {
+            if (!blob || f.bytes > remaining) break;
+            pool->warm_expert(f, blob);
+            remaining -= f.bytes;
+        }
+        pool->warm_start();
     }
 
     // On the doorbell's thread: a visit's rows quantized for its layer as soon as they come, before its choices.
@@ -182,6 +211,7 @@ struct CpuExperts::Impl {
         for (int r = 0; r < rows && !quantized; ++r)
             if (quant[r]) cpu::native_quant_act(fmt[(size_t) layer], input + (size_t) r * kWidth, acts[(size_t) r].data());
         if (n) pool->run_split_multi_native(fmt[(size_t) layer], jobs.data(), n);
+        if (warm_budget) remember(layer, n);
         if (peer_out && !peer->finish(peer_out, err)) peer_failed(err);
     }
     // The doorbell's thread: a new rows publication is quantized, then acknowledged (the buffer goes back to the card); a
@@ -213,12 +243,20 @@ struct CpuExperts::Impl {
                 const uint32_t pub = ring_rows.load(std::memory_order_relaxed);
                 ring.store(0, std::memory_order_relaxed);
                 take_rows();   // the ring's release covers its rows' publication: one not seen before the ring is seen now
-                run((int) (w >> 8 & 0xffu), (int) (w >> 16), pub != 0 && pub == taken);
+                const int tag = (int) (w >> 8 & 0xffu);
+                if (warm_budget) pool->warm_clear();   // join speculative reads before dispatching the actual routes
+                const int layer = warm_budget ? model->geo().visits[(size_t) tag].layer : tag;
+                run(layer, (int) (w >> 16), pub != 0 && pub == taken);
                 fin.store(visit, std::memory_order_release);
+                if (warm_budget && !stop.load(std::memory_order_relaxed) &&
+                    std::atomic_ref<uint32_t>(bell->abort).load(std::memory_order_acquire) == 0) warm_next(tag);
                 busy = std::chrono::steady_clock::now();
                 continue;
             }
-            if (stop.load(std::memory_order_relaxed)) return;
+            if (stop.load(std::memory_order_relaxed)) {
+                if (warm_budget) pool->warm_clear();
+                return;
+            }
             platform::cpu_relax();
             if ((++spins & 63u) != 0) continue;
             const auto now = std::chrono::steady_clock::now();
@@ -260,6 +298,7 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
     std::unique_ptr<CpuExperts> out(new CpuExperts());
     Impl& p = *out->impl_;
     p.model = &m;
+    const model::LoadRequest& fl = m.flags();
     p.n_expert = g.n_expert;
     p.k = g.n_used;
     for (int l = 0; l < g.n_layers; ++l) {
@@ -272,6 +311,7 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
         }
         f.gate_softcap = g.gate_softcap;
         f.up_softcap = g.up_softcap;
+        f.nvfp4_prefetch = fl.diag_cpu_prefetch;
         p.fmt.push_back(f);
         kernels::NativeExpertLayout L = kernels::native_expert_layout(w.gu_type, w.d_type, g.n_embd, g.n_ff_exp);
         L.gate_softcap = g.gate_softcap;
@@ -300,9 +340,24 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
         err = "cannot set up the CPU experts' buffers";
         return nullptr;
     }
-    const model::LoadRequest& fl = m.flags();
     const cpu::PoolAffinity affinity = fl.pool_affinity_given ? fl.pool_affinity : cpu::PoolAffinity::All;
     p.pool = std::make_unique<cpu::ExpertPool>(cpu::start_pool_workers(fl.pool_workers, fl.pool_affinity_given, affinity), affinity);
+    if (fl.diag_l3_warm) {
+        const auto caches = platform::cpu_l3_caches();
+        if (caches.size() == 1 && caches[0].bytes > 0 && p.pool->workers() > 1 &&
+            g.loop_passes > 1 && g.visits.size() <= 256) {
+            p.warm_budget = (size_t) (caches[0].bytes / 8);   // leave room for the rest of the loop's hot weights
+            p.recent.resize((size_t) g.n_layers);
+            const size_t cache_mib = (size_t) (caches[0].bytes >> 20);
+            size_t largest = 0;
+            for (const auto& f : p.fmt) largest = (std::max)(largest, f.bytes);
+            p.pool->warm_reserve((std::min)(p.warm_budget, Impl::kWarmExperts * largest), Impl::kWarmExperts);
+            basalt::log::info("basalt inkling2", "CPU expert warming: %zu MiB shared L3, up to %zu MiB per visit",
+                              cache_mib, p.warm_budget >> 20);
+        } else {
+            basalt::log::warn("basalt inkling2", "CPU expert warming needs one sized L3 cache, multiple workers and a loop of at most 256 visits");
+        }
+    }
     *p.bell = CpuBell{};
     p.server = std::thread([&p] { p.serve(); });
     {   // published once everything it touches is live
@@ -323,13 +378,15 @@ void CpuExperts::rows(int l, int rows, const float* input, cudaStream_t stream) 
     moe_cpu_rows(input, rows, l, p.input_dev, p.bell_dev, p.seq, p.stream);
 }
 
-void CpuExperts::start(int l, int rows, const int32_t* ids, cudaStream_t stream) {
+void CpuExperts::start(int l, int visit, int rows, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
     // the ring runs on the visit's stream, after the rows' publication and before the card's experts: those fill every
     // SM, so a ring beside them would wait for their last blocks and the CPU would start late
     must(cudaEventRecord(p.done, p.stream), "join");
     must(cudaStreamWaitEvent(stream, p.done, 0), "join wait");
-    moe_cpu_ring(ids, rows, p.k, p.model->layer(l).blob_table, l, p.ids_dev, p.bell_dev, p.seq, stream);
+    // The bell echoes this byte without interpreting it. A visit identifies the next layer across loop boundaries.
+    const int tag = p.warm_budget ? visit : l;
+    moe_cpu_ring(ids, rows, p.k, p.model->layer(l).blob_table, tag, p.ids_dev, p.bell_dev, p.seq, stream);
 }
 
 void CpuExperts::finish(int l, int rows, const int32_t* ids, float* out, uint32_t* tally, cudaStream_t stream) {

@@ -72,10 +72,10 @@ void iq1_256_rows(int, const uint8_t*, size_t, int, const void* const*, int, flo
     absent("iq1_256_rows");
 }
 void nvfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, float, float, const SwiGlu&, const void* const*, int, float* const*,
-                       int, int) {
+                       int, int, bool) {
     absent("nvfp4_512_gu_rows");
 }
-void nvfp4_512_down_rows(const uint8_t*, size_t, int, float, const void* const*, int, float* const*, int, int) {
+void nvfp4_512_down_rows(const uint8_t*, size_t, int, float, const void* const*, int, float* const*, int, int, bool) {
     absent("nvfp4_512_down_rows");
 }
 void nvfp4_256_gu_rows(const uint8_t*, size_t, size_t, int, float, float, const SwiGlu&, const void* const*, int, float* const*,

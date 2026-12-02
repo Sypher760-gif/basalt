@@ -37,6 +37,21 @@ int main() {
         for (size_t j = i + 1; j < all.worker_cores.size(); ++j) unique &= all.worker_cores[i] != all.worker_cores[j];
     check(unique, "no core is listed twice");
 
+    const auto caches = cpu_l3_caches();
+    for (const auto& cache : caches)
+        std::printf("cpu L3: %llu bytes, %zu logical processors\n", (unsigned long long) cache.bytes, cache.cpus.size());
+#if defined(_WIN32)
+    if (cpu_info().name.find("7800X3D") != std::string::npos) {
+        check(caches.size() == 1, "the 7800X3D shares one L3 cache");
+        check(caches.size() == 1 && caches[0].bytes == 96ull * 1024 * 1024, "Windows reports the full 96 MiB L3");
+        if (caches.size() == 1) {
+            for (int cpu : all.worker_cores)
+                check(std::find(caches[0].cpus.begin(), caches[0].cpus.end(), cpu) != caches[0].cpus.end(),
+                      "worker CPU " + std::to_string(cpu) + " belongs to the shared L3");
+        }
+    }
+#endif
+
     const CpuTopology skip = detect_cpu_topology(true, CpuAffinity::All);
     if (all.worker_cores.size() > 1) {
         check(skip.host_core == all.worker_cores.front(), "skip_first reserves the first core for the host");

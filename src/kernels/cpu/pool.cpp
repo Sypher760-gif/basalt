@@ -18,6 +18,7 @@
 namespace basalt::kernels::cpu {
 
 namespace {
+constexpr uint64_t kWarmChunk = 64u << 10;   // bytes per warm work claim
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
@@ -90,7 +91,8 @@ void ExpertPool::diag(std::FILE* f) const {
     const uint64_t h = head_.load();
     std::fprintf(f, "  expert pool: epoch %u, batch epoch %u: %u of %u jobs claimed, %u done; %u of %d workers parked, "
                     "%u sleeping; mode %d\n", epoch_.load(), (uint32_t) (h >> 32), (uint32_t) h & 0xffffu,
-                 (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(), mode_);
+                 (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(),
+                 mode_.load(std::memory_order_relaxed));
     std::fprintf(f, "  expert pool active workers: %d\n", active_.load());
     std::fprintf(f, "  expert pool threads:");
     for (int i = 0; i < n_; ++i) {
@@ -326,23 +328,29 @@ int ExpertPool::group_here() const {
     return c >= 0 && c < (int) cpu_group_.size() && cpu_group_[(size_t) c] >= 0 ? cpu_group_[(size_t) c] : 0;
 }
 
+void ExpertPool::warm_reserve(size_t bytes, size_t experts) {
+    // Each expert makes three ranges, each of which may leave a partial span.
+    warm_[0].reserve(bytes / kWarmChunk + 3 * experts);
+}
+
 void ExpertPool::warm_clear() {
     idle_stop();
-    for (int g = 0; g < n_groups_; ++g) {
+    for (int g = 0; g < (std::max)(1, n_groups_); ++g) {
         warm_[g].clear();
         warm_next_[g].store(0, std::memory_order_relaxed);
     }
 }
 
 void ExpertPool::warm_expert(const NativeFmt& f, const uint8_t* blob) {
-    constexpr uint64_t kChunk = 64u << 10;   // a worker's claim
     const auto add = [&](int g, const uint8_t* p, uint64_t n) {
-        for (uint64_t o = 0; o < n; o += kChunk) warm_[g].push_back({p + o, (uint32_t) (std::min)(kChunk, n - o)});
+        for (uint64_t o = 0; o < n; o += kWarmChunk)
+            warm_[g].push_back({p + o, (uint32_t) (std::min)(kWarmChunk, n - o)});
     };
-    for (int g = 0; g < n_groups_; ++g) {
+    const int groups = (std::max)(1, n_groups_);
+    for (int g = 0; g < groups; ++g) {
         int flo = 0, fhi = 0, dlo = 0, dhi = 0;
-        group_rows(g, n_groups_, (int) f.n_ff, flo, fhi);
-        group_rows(g, n_groups_, (int) f.n_embd, dlo, dhi);
+        group_rows(g, groups, (int) f.n_ff, flo, fhi);
+        group_rows(g, groups, (int) f.n_embd, dlo, dhi);
         add(g, blob + (size_t) flo * f.gu_row, (uint64_t) (fhi - flo) * f.gu_row);
         add(g, blob + f.up_off + (size_t) flo * f.up_row, (uint64_t) (fhi - flo) * f.up_row);
         add(g, blob + f.down_off + (size_t) dlo * f.d_row, (uint64_t) (dhi - dlo) * f.d_row);
@@ -350,14 +358,14 @@ void ExpertPool::warm_expert(const NativeFmt& f, const uint8_t* blob) {
 }
 
 void ExpertPool::warm_start() {
-    if (n_groups_ > 0) idle_start(&ExpertPool::warm_work, this);
+    if (n_groups_ > 0 || !warm_[0].empty()) idle_start(&ExpertPool::warm_work, this);
 }
 
 // A parked worker's warm work: its group's spans, a claim at a time, one load a cache line, until they run out or the
 // pool stops the work (checked every 4 KiB).
 void ExpertPool::warm_work(void* ctx, int, int, const std::atomic<bool>& stop) {
     ExpertPool& pool = *(ExpertPool*) ctx;
-    const int g = pool.group_here();
+    const int g = pool.n_groups_ > 0 ? pool.group_here() : 0;
     const std::vector<WarmSpan>& sp = pool.warm_[g];
     uint64_t acc = 0;
     for (;;) {
@@ -371,7 +379,7 @@ void ExpertPool::warm_work(void* ctx, int, int, const std::atomic<bool>& stop) {
                 return;
             }
             const uint32_t end = (std::min)(n, o + 4096);
-            for (uint32_t q = o; q < end; q += 64) acc += *(const volatile uint64_t*) (p + q);
+            for (uint32_t q = o; q < end; q += 64) acc += *(const volatile uint8_t*) (p + q);
         }
     }
     pool.warm_sink_.fetch_add(acc, std::memory_order_relaxed);
@@ -452,7 +460,7 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
 }
 
 void ExpertPool::drain(int id, uint32_t epoch) {
-    if (mode_ == 9) {
+    if (mode_.load(std::memory_order_relaxed) == 9) {
         drain_groups(id, epoch);
         return;
     }
@@ -462,7 +470,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
-        if (mode_ == 7) {
+        if (mode_.load(std::memory_order_relaxed) == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
@@ -576,7 +584,7 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx) {
     idle_fn_ = fn;
     idle_ctx_ = ctx;
     idle_halt_.store(false, std::memory_order_relaxed);
-    mode_ = 7;
+    mode_.store(7, std::memory_order_relaxed);
     const int act = active_.load(std::memory_order_relaxed);
     njobs_ = act;
     begin_batch(act);   // the host does not drain it
@@ -599,12 +607,12 @@ void ExpertPool::idle_stop() {
     }
     wait_done((int) claimed);
     idle_live_ = false;
-    mode_ = 0;
+    mode_.store(0, std::memory_order_relaxed);
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
     idle_stop();
-    mode_ = mode;
+    mode_.store(mode, std::memory_order_relaxed);
     njobs_ = n_tasks;
     const uint32_t e = begin_batch(n_tasks);
     drain(-1, e);
@@ -659,7 +667,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         for (int e = 0; e < n; ++e) fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
         const int per = n * (group_gu_parts_ + group_d_parts_);
         tasks = G * per;
-        mode_ = 9;
+        mode_.store(9, std::memory_order_relaxed);
         njobs_ = tasks;
         done_.store(0, std::memory_order_relaxed);
         const uint32_t ep = epoch_.load(std::memory_order_relaxed) + 1;
@@ -671,7 +679,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         pend_n_ = n;
         return true;
     }
-    mode_ = 8;
+    mode_.store(8, std::memory_order_relaxed);
     njobs_ = tasks;
     pend_epoch_ = begin_batch(tasks);
     pend_tasks_ = tasks;
@@ -692,7 +700,7 @@ void ExpertPool::finish_split_multi_native() {
         ms_multi_gu += ms * pend_gu_share_;
         ms_multi_down += ms * (1.0 - pend_gu_share_);
         multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
-        mode_ = 0;
+        mode_.store(0, std::memory_order_relaxed);
         pend_tasks_ = 0;
     }
     if (batch_held_.exchange(false, std::memory_order_acq_rel)) batch_gate_.release();
@@ -718,7 +726,7 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
         ms_multi_down += ms * (1.0 - gu_share);
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
-    mode_ = 0;
+    mode_.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace basalt::kernels::cpu

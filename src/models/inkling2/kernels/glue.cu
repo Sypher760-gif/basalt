@@ -9,6 +9,7 @@
 // kDecodeRows rows touches distinct slots, and none of the kConv - 1 its rows read before it (kDecodeRows + kConv - 1 <=
 // kConvRing).
 #include "basalt/kernels/expert_rows.hpp"
+#include "basalt/kernels/hadamard.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
@@ -178,9 +179,11 @@ __device__ __forceinline__ void load_row(const float* __restrict__ p, float (&x)
 
 // RMS norm of the thread-held row x with the thread-held weights w, into q8_1, or the experts' activation rows when `xh`
 // is set (f16, or bf16 with `bf16`, at xh_pos), and fp32 when `f32` is set: the sum of squares each warp's, then the
-// warps' in warp order. The kernel's last use of `red` (kWarpsB + 1 floats).
+// warps' in warp order. When `act_bf16` is set, also emits BF16 rows with optional normalized block-wise FHT of size H.
+// The kernel's last use of `red` (kWarpsB + 1 floats).
+template <int H = 0>
 __device__ __forceinline__ void norm_out(const float (&x)[kPer], const float (&w)[kPer], float eps, void* q8, void* xh, bool bf16,
-                                         float* f32, int r, float* red) {
+                                         float* f32, int r, float* red, uint16_t* act_bf16 = nullptr, float* sh_h = nullptr) {
     float ss = 0.f;
 #pragma unroll
     for (int j = 0; j < kPer; ++j) ss = fmaf(x[j], x[j], ss);
@@ -211,7 +214,19 @@ __device__ __forceinline__ void norm_out(const float (&x)[kPer], const float (&w
         }
         return;
     }
-    q8_store3(y, reinterpret_cast<Q81*>(q8) + (size_t) r * (kWidth / 32), wp, lane);
+    if (q8) q8_store3(y, reinterpret_cast<Q81*>(q8) + (size_t) r * (kWidth / 32), wp, lane);
+    if (act_bf16) {
+#pragma unroll
+        for (int j = 0; j < kPer; ++j) {
+            float yb = y[j];
+            if constexpr (H == 16 || H == 32) {
+                bk::hadamard_warp1<H>(yb, lane);
+            } else if constexpr (H == 64 || H == 128) {
+                bk::hadamard_block1<H>(yb, (int) threadIdx.x, sh_h);
+            }
+            act_bf16[(size_t) r * kWidth + threadIdx.x + j * kThreads] = __bfloat16_as_ushort(__float2bfloat16(yb));
+        }
+    }
 }
 
 using prep::conv_in;
@@ -253,6 +268,7 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
     }
 }
 
+template <int H>
 __global__ void __launch_bounds__(kThreads) mix_norm_kernel(MixNorm a) {
     const int r = blockIdx.x, q = blockIdx.y, n = a.st.n;
     if (a.kv_k && r == (int) gridDim.x - 1) {   // the read-ahead's block: constant through the window, no wait
@@ -273,6 +289,7 @@ __global__ void __launch_bounds__(kThreads) mix_norm_kernel(MixNorm a) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     __shared__ float red[kMaxMix * 2 * (kWarpsB + 1)];
+    __shared__ float sh_h[H >= 64 ? kThreads : 1];
 #pragma unroll
     for (int i = 0; i < kMaxMix; ++i)
         if (i == n - 1)
@@ -294,7 +311,7 @@ __global__ void __launch_bounds__(kThreads) mix_norm_kernel(MixNorm a) {
             a.mix_out[(size_t) q * a.out_stride + (size_t) r * kWidth + threadIdx.x + j * kThreads] = mixed[j];
         return;
     }
-    norm_out(mixed, nw, a.eps, a.q8[q], nullptr, false, q == 0 ? a.norm_out : nullptr, r, red);
+    norm_out<H>(mixed, nw, a.eps, a.q8[q], nullptr, false, q == 0 ? a.norm_out : nullptr, r, red, a.bf16[q], sh_h);
 }
 
 // ---- loop controllers --------------------------------------------------------------------------------------------------
@@ -840,8 +857,15 @@ void mix_norm(const MixNorm& a, int n_out, int rows, void* stream) {
     check_rows(rows, "mix_norm");
     if (a.st.n < 1 || a.st.n > kMaxMix || n_out < 1 || (!a.mix_out && n_out > 3))
         throw std::runtime_error("inkling2 mix_norm: states or outputs");
-    bk::launch_pdl(mix_norm_kernel, dim3((unsigned) (rows + (a.kv_k ? 1 : 0)), (unsigned) n_out), dim3(kThreads), 0, (cudaStream_t) stream,
-                   a);
+    if (!bk::valid_hadamard_block(a.bf16_hadamard))
+        throw std::runtime_error("inkling2 mix_norm: invalid hadamard block size");
+    const dim3 bg((unsigned) (rows + (a.kv_k ? 1 : 0)), (unsigned) n_out);
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (a.bf16_hadamard == 0) bk::launch_pdl(mix_norm_kernel<0>, bg, dim3(kThreads), 0, s, a);
+    else if (a.bf16_hadamard == 16) bk::launch_pdl(mix_norm_kernel<16>, bg, dim3(kThreads), 0, s, a);
+    else if (a.bf16_hadamard == 32) bk::launch_pdl(mix_norm_kernel<32>, bg, dim3(kThreads), 0, s, a);
+    else if (a.bf16_hadamard == 64) bk::launch_pdl(mix_norm_kernel<64>, bg, dim3(kThreads), 0, s, a);
+    else bk::launch_pdl(mix_norm_kernel<128>, bg, dim3(kThreads), 0, s, a);
     check("mix_norm");
 }
 

@@ -15,7 +15,7 @@
 namespace cpu = basalt::kernels::cpu;
 
 namespace {
-enum class Mode { Avx2Base, Avx2Dpbusd, Avx2Vnni, Avx2Disp, Avx512 };
+enum class Mode { Avx2Base, Avx2Dpbusd, Avx2Vnni, Avx2Disp, Avx512, Avx512Prefetch };
 
 const char* mode_name(Mode m) {
     switch (m) {
@@ -24,6 +24,7 @@ const char* mode_name(Mode m) {
         case Mode::Avx2Vnni: return "AVX2-vnni8";
         case Mode::Avx2Disp: return "AVX2";
         case Mode::Avx512: return "AVX512";
+        case Mode::Avx512Prefetch: return "AVX512-prefetch";
     }
     return "";
 }
@@ -36,7 +37,10 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Dpbusd: cpu::nvfp4_256_gu_rows_dpbusd(w, stride, up, n, .1f, .1f, glu, act, nt, out, r0, r1); break;
             case Mode::Avx2Vnni: cpu::nvfp4_256_gu_rows_vnni(w, stride, up, n, .1f, .1f, glu, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::nvfp4_256_gu_rows(w, stride, up, n, .1f, .1f, glu, act, nt, out, r0, r1); break;
-            case Mode::Avx512: cpu::nvfp4_512_gu_rows(w, stride, up, n, .1f, .1f, glu, act, nt, out, r0, r1); break;
+            case Mode::Avx512:
+            case Mode::Avx512Prefetch:
+                cpu::nvfp4_512_gu_rows(w, stride, up, n, .1f, .1f, glu, act, nt, out, r0, r1, m == Mode::Avx512Prefetch);
+                break;
         }
     } else {
         switch (m) {
@@ -44,7 +48,10 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Dpbusd: cpu::nvfp4_256_down_rows_dpbusd(w, stride, n, .1f, act, nt, out, r0, r1); break;
             case Mode::Avx2Vnni: cpu::nvfp4_256_down_rows_vnni(w, stride, n, .1f, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::nvfp4_256_down_rows(w, stride, n, .1f, act, nt, out, r0, r1); break;
-            case Mode::Avx512: cpu::nvfp4_512_down_rows(w, stride, n, .1f, act, nt, out, r0, r1); break;
+            case Mode::Avx512:
+            case Mode::Avx512Prefetch:
+                cpu::nvfp4_512_down_rows(w, stride, n, .1f, act, nt, out, r0, r1, m == Mode::Avx512Prefetch);
+                break;
         }
     }
 }
@@ -59,7 +66,7 @@ double card_softcap(double g, double u) { return kCapG * std::tanh(g / kCapG) / 
 // `softcap`: the softcapped SwiGLU, its caps near the values' spread so that tanh bends them
 int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited = false, bool softcap = false) {
     constexpr int T = 8;
-    const bool wide = mode == Mode::Avx512;
+    const bool wide = mode == Mode::Avx512 || mode == Mode::Avx512Prefetch;
     const size_t stride = ggml_row_size(GGML_TYPE_NVFP4, n), up = stride * rows;
     std::vector<uint8_t> weights(up * (gate ? 2 : 1));
     std::mt19937 rng(42 + n + rows);
@@ -176,7 +183,7 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited 
 // Zero inputs and quantizer-produced activation extremes (-127..+127) against extreme NVFP4 nibbles (0x7 = +6, 0xF = -6).
 int check_extremes(Mode mode) {
     constexpr int n = 128, rows = 9, T = 8;
-    const bool wide = mode == Mode::Avx512;
+    const bool wide = mode == Mode::Avx512 || mode == Mode::Avx512Prefetch;
     const auto traits = wide ? ggml_get_type_traits_cpu_avx512 : ggml_get_type_traits_cpu_avx2;
     const auto* q = traits(GGML_TYPE_Q8_0);
     const auto* dot = traits(GGML_TYPE_NVFP4);
@@ -292,7 +299,10 @@ int main() {
     std::vector<Mode> modes = {Mode::Avx2Base, Mode::Avx2Disp};
     if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Dpbusd);
     if (cpu::cpu_avxvnni_int8_ok()) modes.push_back(Mode::Avx2Vnni);
-    if (cpu::cpu_avx512_ok()) modes.push_back(Mode::Avx512);
+    if (cpu::cpu_avx512_ok()) {
+        modes.push_back(Mode::Avx512);
+        modes.push_back(Mode::Avx512Prefetch);
+    }
     int bad = 0;
     for (Mode m : modes) {
         bad += check(64, 7, true, false, m);
@@ -302,8 +312,12 @@ int main() {
         bad += check(2560, 640, true, false, m);
         bad += check(640, 2560, false, false, m);
         bad += check(5120, 24, true, false, m, true);   // the DeepSeek geometry with its SwiGLU limit
-        bad += check(2560, 72, true, false, m, false, true);   // the Inkling geometry with its softcapped SwiGLU
+        bad += check(2560, 72, true, false, m, false, true);
         bad += check(2304, 40, false, false, m);
+        if (m == Mode::Avx512 || m == Mode::Avx512Prefetch) {
+            bad += check(2304, 1152, true, false, m, false, true);   // Inkling-2-Mini gate/up and down
+            bad += check(1152, 2304, false, false, m);
+        }
         bad += check_extremes(m);
     }
     bad += check_native_softcap(GGML_TYPE_Q8_0);

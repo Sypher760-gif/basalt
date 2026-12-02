@@ -494,9 +494,10 @@ def make_handler(target: Service | Router):
                 shown = router.shown()
                 load = shown.load_progress()
                 self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
-                                 "images": shown.vision is not None, "api_key": bool(svc.api_key),
-                                 "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
-                                 "percent": load.get("percent") if load else None, "swap": router.swap_status()})
+                                  "images": shown.vision is not None, "api_key": bool(svc.api_key),
+                                  "loaded": shown.loaded(), "unloaded": not shown.loaded(),
+                                  "loading": shown.loading, "service": "basalt",
+                                  "percent": load.get("percent") if load else None, "swap": router.swap_status()})
             elif path == "/status":
                 if not self._authorized():                  # it shows the last answer's tail
                     return

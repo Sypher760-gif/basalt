@@ -1,12 +1,16 @@
 // src/models/inkling2/kernels/dspark.cu - the DSpark drafter's own kernels (basalt/models/inkling2/dspark_kernels.hpp).
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 
+#include "basalt/kernels/hadamard.cuh"
 #include "basalt/kernels/head_proxy.cuh"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "../../../kernels/cuda/philox.cuh"
 #include "basalt/models/inkling2/kernels.hpp"
 
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -287,33 +291,91 @@ __device__ __forceinline__ float q8p_dot(const void* __restrict__ planes, int64_
     return warp_sum(s);
 }
 
+// One NVFP4_PLANES row (n_in = nb * 32) by a q8_1 row on a warp.
+__device__ __forceinline__ float nvfp4p_dot(const void* __restrict__ planes, const float* __restrict__ w_scale,
+                                            int64_t n_vocab, int64_t v, const Q81* x, int nb, int lane) {
+    constexpr float kE2M1[16] = {0.f,  0.5f,  1.f,  1.5f,  2.f,  3.f,  4.f,  6.f,
+                                 -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+    const int K = nb * 32;
+    const int ng = nb * 2;
+    const uint8_t* codes = static_cast<const uint8_t*>(planes) + v * (K / 2);
+    const uint8_t* scales = static_cast<const uint8_t*>(planes) + basalt::kernels::nvfp4p::scale_offset(n_vocab, K);
+    float s = 0.f;
+    for (int g = lane; g < ng; g += 32) {
+        const uint2 cw = __ldg(reinterpret_cast<const uint2*>(codes + g * 8));
+        const uint8_t sb = __ldg(scales + basalt::kernels::nvfp4p::scale_index(v, g, K));
+        const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) sb, __NV_E4M3)));
+        const Q81& xb = x[g >> 1];
+        const int8_t* xq = xb.qs + ((g & 1) << 4);
+        const float d8 = __low2float(xb.ds);
+        float acc = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t b0 = (cw.x >> (8 * j)) & 0xffu;
+            const uint32_t b1 = (cw.y >> (8 * j)) & 0xffu;
+            acc = fmaf(kE2M1[b0 & 15u], (float) xq[2 * j], acc);
+            acc = fmaf(kE2M1[b0 >> 4], (float) xq[2 * j + 1], acc);
+            acc = fmaf(kE2M1[b1 & 15u], (float) xq[8 + 2 * j], acc);
+            acc = fmaf(kE2M1[b1 >> 4], (float) xq[8 + 2 * j + 1], acc);
+        }
+        s = fmaf(sd * d8, acc, s);
+    }
+    return warp_sum(s) * (*w_scale);
+}
+
+// One BF16 tail row by a q8_1 row on a warp.
+__device__ __forceinline__ float bf16_dot(const uint16_t* __restrict__ tail, int64_t r, const Q81* x, int nb, int lane) {
+    const uint16_t* row = tail + r * (nb * 32);
+    float s = 0.f;
+    for (int b = lane; b < nb; b += 32) {
+        const Q81& xb = x[b];
+        const float d8 = __low2float(xb.ds);
+        float acc = 0.f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j)
+            acc = fmaf(__bfloat162float(__ushort_as_bfloat16(__ldg(row + b * 32 + j))), (float) xb.qs[j], acc);
+        s = fmaf(d8, acc, s);
+    }
+    return warp_sum(s);
+}
+
 // Row v's exact logit (every lane gets it). When h.fold == nullptr, xh holds the combined vector h + out_w * lat + out_b.
 __device__ __forceinline__ float exact_logit(const DsHead& h, int64_t v, const Q81* xh, const Q81* xl, int lane) {
-    const float a = h.head_planes
-                        ? q8p_dot(h.head, h.n_vocab, v, xh, kHeadNb, lane)
-                        : q80_dot(static_cast<const uint8_t*>(h.head) + v * kQ8Row, xh, kHeadNb, lane);
+    const float a = h.head_fp4_scale
+                        ? (v < h.head_fp4_rows
+                               ? nvfp4p_dot(h.head, h.head_fp4_scale, h.head_fp4_rows, v, xh, kHeadNb, lane)
+                               : bf16_dot(h.head_tail, v - h.head_fp4_rows, xh, kHeadNb, lane))
+                        : h.head_planes
+                            ? q8p_dot(h.head, h.n_vocab, v, xh, kHeadNb, lane)
+                            : q80_dot(static_cast<const uint8_t*>(h.head) + v * kQ8Row, xh, kHeadNb, lane);
     if (!h.fold) return capf(a, h.cap);
     const float b = q80_dot(static_cast<const uint8_t*>(h.fold) + v * kFoldRow, xl, kFoldNb, lane);
     return capf(a + b + h.fold_b[v], h.cap);
 }
 
-// Combines hd_row[e] + out_b[e] + sum_k out_w[e][k] * latent[k] and quantizes directly into Q8_1 block blockIdx.x.
-// Grid: (kHeadNb, count), Block: 256 threads (8 warps; each warp handles 4 consecutive rows with 1 coalesced uint4/lane).
+// Combines hd_row[e] + out_b[e] + sum_k out_w[e][k] * latent[k], optionally applies normalized block-wise FHT of size H,
+// and quantizes directly into Q8_1 blocks.
+// Grid: (kWidth / kBlk, count), Block: 256 threads (8 warps; each warp handles kBlk/8 consecutive rows with coalesced uint4/lane).
+template <int H = 0>
 __global__ void __launch_bounds__(256) combine_h_kernel(const float* __restrict__ hd, const float* __restrict__ latent,
                                                         const uint16_t* __restrict__ out_w, const float* __restrict__ out_b,
                                                         int step_i, int n_max, Q81* __restrict__ h_eff_q8) {
+    constexpr int kBlk = (H >= 64) ? H : 32;
+    constexpr int kRowsPerWarp = kBlk / 8;
+    constexpr int kQWarps = kBlk / 32;
+    static_assert(kWidth % kBlk == 0, "kWidth must be divisible by combine_h block size");
     __shared__ float s_lat[kDsRank];
-    __shared__ float s_val[32];
+    __shared__ float s_val[kBlk];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int blk = (int) blockIdx.x;
     const int b = (int) blockIdx.y;
     s_lat[tid] = latent[(int64_t) b * kDsRank + tid];
     __syncthreads();
     const float* hd_b = hd + ((int64_t) b * n_max + step_i) * kWidth;
-    const int e0 = blk * 32 + warp * 4;
+    const int e0 = blk * kBlk + warp * kRowsPerWarp;
     const int k0 = lane * 8;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < kRowsPerWarp; ++j) {
         const int e = e0 + j;
         const uint4 w4 = reinterpret_cast<const uint4*>(out_w + (int64_t) e * kDsRank)[lane];
         float acc = __uint_as_float(w4.x << 16) * s_lat[k0 + 0] + __uint_as_float(w4.x & 0xffff0000u) * s_lat[k0 + 1];
@@ -321,15 +383,43 @@ __global__ void __launch_bounds__(256) combine_h_kernel(const float* __restrict_
         acc += __uint_as_float(w4.z << 16) * s_lat[k0 + 4] + __uint_as_float(w4.z & 0xffff0000u) * s_lat[k0 + 5];
         acc += __uint_as_float(w4.w << 16) * s_lat[k0 + 6] + __uint_as_float(w4.w & 0xffff0000u) * s_lat[k0 + 7];
         const float dot = warp_sum(acc);
-        if (lane == 0) s_val[warp * 4 + j] = hd_b[e] + out_b[e] + dot;
+        if (lane == 0) s_val[warp * kRowsPerWarp + j] = hd_b[e] + out_b[e] + dot;
     }
     __syncthreads();
-    if (warp == 0) {
-        const float xi = s_val[lane];
+    float xi = (warp < kQWarps) ? s_val[tid] : 0.f;
+    if constexpr (H == 16 || H == 32) {
+        if (warp == 0) basalt::kernels::hadamard_warp1<H>(xi, lane);
+    } else if constexpr (H == 64 || H == 128) {
+        if (warp < kQWarps) {
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const bool hi = (lane & off) != 0;
+                const float other = __shfl_xor_sync(0xffffffffu, xi, off);
+                xi = hi ? __fsub_rn(other, xi) : __fadd_rn(xi, other);
+            }
+            s_val[tid] = xi;
+        }
+        __syncthreads();
+        if (warp < kQWarps) {
+            const float other32 = s_val[tid ^ 32];
+            xi = (tid & 32) ? __fsub_rn(other32, xi) : __fadd_rn(xi, other32);
+        }
+        if constexpr (H == 128) {
+            __syncthreads();
+            if (warp < kQWarps) s_val[tid] = xi;
+            __syncthreads();
+            if (warp < kQWarps) {
+                const float other64 = s_val[tid ^ 64];
+                xi = (tid & 64) ? __fsub_rn(other64, xi) : __fadd_rn(xi, other64);
+            }
+        }
+        if (warp < kQWarps) xi = __fmul_rn(xi, basalt::kernels::hadamard_inv_sqrt<H>());
+    }
+    if (warp < kQWarps) {
         const float amax = warp_max(fabsf(xi));
         const float sum = warp_sum(xi);
         const float d = basalt::kernels::q8_1_finite(amax / 127.0f);
-        Q81* dst = h_eff_q8 + (int64_t) b * kHeadNb + blk;
+        Q81* dst = h_eff_q8 + (int64_t) b * kHeadNb + blk * kQWarps + warp;
         dst->qs[lane] = basalt::kernels::q8_1_quant(xi, d, amax);
         if (lane == 0) dst->ds = basalt::kernels::q8_1_ds(d, sum);
     }
@@ -729,8 +819,9 @@ __global__ void __launch_bounds__(512) head_final_kernel(DsHead h, const Q81* __
         return;
     }
     for (int c = warp; c < n; c += 16) {   // by token from here: the pick's tie goes to the lower token
-        const int64_t tok = token_of(f.list[c], n_tiles);
-        const float y = exact_logit(h, tok, xh, xl, lane);
+        const int64_t row_idx = token_of(f.list[c], n_tiles);
+        const int64_t tok = h.keep_ids ? (int64_t) h.keep_ids[row_idx] : row_idx;
+        const float y = exact_logit(h, row_idx, xh, xl, lane);
         if (lane == 0) {
             f.ex[c] = y;
             f.list[c] = (int) tok;
@@ -913,18 +1004,32 @@ void dspark_head_base(const DsHead& h, const void* hq, int rows, float* approx, 
 }
 
 void dspark_combine_h(const float* hd_row, const float* latent, const uint16_t* out_w, const float* out_b,
-                      void* h_eff_q8, void* stream) {
-    combine_h_kernel<<<dim3(kHeadNb, 1), 256, 0, (cudaStream_t) stream>>>(
-        hd_row, latent, out_w, out_b, 0, 1, static_cast<Q81*>(h_eff_q8));
-    check("combine h");
+                      void* h_eff_q8, void* stream, int hadamard) {
+    dspark_combine_h_batch(hd_row, latent, out_w, out_b, 0, 1, 1, h_eff_q8, stream, hadamard);
 }
 
 void dspark_combine_h_batch(const float* hd, const float* latent, const uint16_t* out_w, const float* out_b,
-                            int step_i, int n_max, int count, void* h_eff_q8, void* stream) {
+                            int step_i, int n_max, int count, void* h_eff_q8, void* stream, int hadamard) {
     if (count <= 0) return;
-    combine_h_kernel<<<dim3(kHeadNb, (unsigned) count), 256, 0, (cudaStream_t) stream>>>(
-        hd, latent, out_w, out_b, step_i, n_max, static_cast<Q81*>(h_eff_q8));
-    check("combine h batch");
+    if (!basalt::kernels::valid_hadamard_block(hadamard))
+        throw std::runtime_error("inkling2 dspark combine_h: invalid hadamard block size");
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (hadamard == 0)
+        combine_h_kernel<0><<<dim3(kWidth / 32, (unsigned) count), 256, 0, s>>>(
+            hd, latent, out_w, out_b, step_i, n_max, static_cast<Q81*>(h_eff_q8));
+    else if (hadamard == 16)
+        combine_h_kernel<16><<<dim3(kWidth / 32, (unsigned) count), 256, 0, s>>>(
+            hd, latent, out_w, out_b, step_i, n_max, static_cast<Q81*>(h_eff_q8));
+    else if (hadamard == 32)
+        combine_h_kernel<32><<<dim3(kWidth / 32, (unsigned) count), 256, 0, s>>>(
+            hd, latent, out_w, out_b, step_i, n_max, static_cast<Q81*>(h_eff_q8));
+    else if (hadamard == 64)
+        combine_h_kernel<64><<<dim3(kWidth / 64, (unsigned) count), 256, 0, s>>>(
+            hd, latent, out_w, out_b, step_i, n_max, static_cast<Q81*>(h_eff_q8));
+    else
+        combine_h_kernel<128><<<dim3(kWidth / 128, (unsigned) count), 256, 0, s>>>(
+            hd, latent, out_w, out_b, step_i, n_max, static_cast<Q81*>(h_eff_q8));
+    check("combine h");
 }
 
 void dspark_head_pick(const DsHead& h, const void* hq, const void* latq, const float* approx, int i, void* scratch, int32_t* prev,
@@ -1496,8 +1601,9 @@ __global__ void __launch_bounds__(512) head_final_batch_kernel(DsHead h, const Q
         return;
     }
     for (int c = warp; c < n; c += 16) {
-        const int64_t tok = token_of(f.list[c], n_tiles);
-        const float y = exact_logit(h, tok, xh, xl, lane);
+        const int64_t row_idx = token_of(f.list[c], n_tiles);
+        const int64_t tok = h.keep_ids ? (int64_t) h.keep_ids[row_idx] : row_idx;
+        const float y = exact_logit(h, row_idx, xh, xl, lane);
         if (lane == 0) {
             f.ex[c] = y;
             f.list[c] = (int) tok;

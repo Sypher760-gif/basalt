@@ -123,11 +123,13 @@ public:
     int groups() const { return n_groups_; }
     /// The group of the processor the calling thread runs on (0 without split_by_groups).
     int group_here() const;
-    /// Warming (with split_by_groups): byte ranges read into the caches of the group that computes them, by the parked
+    /// Warming: byte ranges read into the shared cache (or the group that computes them with split_by_groups), by parked
     /// workers, until the next batch. warm_clear empties the list, warm_expert adds each group's rows of an expert's blob
     /// (its gate and up rows, then its down rows: the way a batch reads them), warm_start runs the list (again after a
     /// batch: on from where it stopped), warm_stop ends the work. One thread drives them, the one that runs the batches.
     void warm_clear();
+    /// Reserve span storage before scheduling idle work with a byte budget and at most `experts` experts.
+    void warm_reserve(size_t bytes, size_t experts);
     void warm_expert(const NativeFmt& f, const uint8_t* blob);
     void warm_start();
     void warm_stop() { idle_stop(); }
@@ -250,7 +252,8 @@ private:
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
     int njobs_ = 0;
-    int mode_ = 0;   // 7 idle work, 8 the native batch
+    // A late worker can inspect the mode before its claim of a finished epoch fails.
+    std::atomic<int> mode_{0};   // 7 idle work, 8 the native batch, 9 the grouped native batch
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];

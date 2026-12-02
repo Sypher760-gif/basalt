@@ -3,6 +3,7 @@
 // a step reads must hold the value that forward reads there.
 #include "basalt/core/model_format.hpp"
 #include "models/inkling2/pack.hpp"
+#include "models/inkling2/spill_warm.hpp"
 #include "models/inkling2/walk.hpp"
 
 #include <chrono>
@@ -115,6 +116,30 @@ void check(int layers, int block, int passes) {
     expect(w.n_blocks == (int) ref_blocks.size(), "the head's block count", -1);
     for (int j = 0; j < w.n_blocks && j < (int) ref_blocks.size(); ++j)
         expect(buf[(int) w.blocks[j]] == ref_blocks[(size_t) j], "the head's block", -1);
+}
+
+void check_warm() {
+    Geometry g;
+    g.loop_start = 6;
+    g.loop_end = 18;
+    g.loop_passes = 3;
+    g.visits = loop_visits(24, 6, 18, 3);
+    int warmed = 0;
+    for (size_t i = 0; i < g.visits.size(); ++i) {
+        const int target = next_spill_warm_layer(g, i);
+        warmed += target >= 0;
+        expect(target == -1 || (target >= 6 && target <= 17), "warming selects only repeated layers", (int) i);
+    }
+    expect(warmed == 36, "lookahead covers all three core passes", -1);
+    expect(next_spill_warm_layer(g, 4) == -1, "warming skips the prelude", 4);
+    expect(next_spill_warm_layer(g, 5) == 6, "warming enters the core", 5);
+    expect(next_spill_warm_layer(g, 17) == 6, "warming follows the loop back edge", 17);
+    expect(next_spill_warm_layer(g, 29) == 6, "warming follows the second loop back edge", 29);
+    expect(next_spill_warm_layer(g, 41) == -1, "warming skips the coda", 41);
+    expect(next_spill_warm_layer(g, g.visits.size() - 1) == -1, "warming stops at the end of the window", -1);
+    g.loop_passes = 1;
+    g.visits = loop_visits(24, 6, 18, 1);
+    expect(next_spill_warm_layer(g, 5) == -1, "single pass layers do not need warming", 5);
 }
 
 // The split walk over two cards: each card's buffers hold what its own steps wrote and what its segments pulled; every
@@ -296,6 +321,7 @@ int main() {
         for (size_t i = 0; i < w.steps.size(); ++i)   // one card mixes a pass's messages at the loop's first layer, as before
             expect(one[0].mix_msgs[i] == (w.steps[i].msgs && g.visits[i].layer == g.loop_start), "one card's message mixes", (int) i);
     }
+    check_warm();
     check(24, 6, 3);   // Inkling 2 Mini
     check(24, 6, 1);
     check(24, 6, 2);

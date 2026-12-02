@@ -78,7 +78,15 @@ public:
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const uint8_t* head() const { return head_; }              ///< Q8_0 [n_vocab][n_embd]
+    const uint8_t* head() const { return head_; }              ///< Q8_0 or NVFP4_PLANES [head_rows][n_embd]
+    const float* head_fp4_scale() const { return head_fp4_scale_; }
+    int64_t head_fp4_rows() const { return head_fp4_rows_; }
+    const uint16_t* head_tail() const { return head_tail_; }
+    bool head_nvfp4() const { return head_nvfp4_; }
+    int head_hadamard() const { return head_hadamard_; }
+    int64_t head_rows() const { return head_rows_; }
+    bool head_trimmed() const { return head_keep_d_ != nullptr; }
+    const int32_t* head_keep_ids() const { return head_keep_d_; }
     const uint16_t* embedding() const { return embd_dev_; }    ///< BF16 [n_vocab][n_embd], mapped host memory
     const float* embed_norm() const { return embed_norm_; }
     const float* output_norm() const { return output_norm_; }
@@ -128,6 +136,11 @@ public:
     /// blob table entries point at the copies. A map the card refuses reads the card again, and copies go back, the lowest
     /// ranked first, until `keep_free` is free. Bytes copied.
     uint64_t promote(uint64_t keep_free);
+    /// Same as promote(), without adding kLateRoom (used once warmup kernels and graphs are loaded).
+    uint64_t promote_warm(uint64_t keep_free);
+    /// Re-checks live free VRAM and promotes additional RAM experts if stranded VRAM exceeds `keep_free` (+ hysteresis).
+    /// Returns true if any experts were promoted.
+    bool reclaim_room(uint64_t keep_free, bool warm, const std::string& where);
     /// The bytes beyond the counted room that every RAM expert needs to be on the card with `keep_free` still free (a
     /// grow's bytes in it: what the grow would send back); 0 when that fits or none may come back (a lend, a retired
     /// range, a wedge).
@@ -283,6 +296,15 @@ private:
     std::vector<LayerWeights> layers_;
     std::vector<void*> dev_;                 ///< every device allocation, freed with the model
     uint8_t* head_ = nullptr;
+    float* head_fp4_scale_ = nullptr;
+    int64_t head_fp4_rows_ = 0;
+    uint16_t* head_tail_ = nullptr;          ///< BF16 [head_rows_ - head_fp4_rows_][n_embd] when head_nvfp4_ is on
+    bool head_nvfp4_ = false;
+    int head_hadamard_ = 0;                  ///< block-wise FHT size (0, 16, 32, 64, 128) on NVFP4 lm_head + BF16 tail
+    int64_t head_rows_ = 0;                  ///< active LM head rows (== n_vocab unless BASALT_HEAD_TRIM is set)
+    int32_t* head_keep_d_ = nullptr;         ///< device [head_rows_]: compact row -> real token id (null when untrimmed)
+    std::vector<int32_t> head_keep_host_;    ///< host copy during plan()/attach(), freed in attach()
+    std::vector<uint8_t> head_q8_host_;      ///< temporary host Q8_0 staging for lm_head when head_nvfp4_ or head_trimmed() is on
     uint16_t* embd_host_ = nullptr;          ///< pinned, mapped
     uint16_t* embd_dev_ = nullptr;           ///< its device address
     const float* embed_norm_ = nullptr;

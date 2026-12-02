@@ -605,6 +605,25 @@ __global__ void softcap_kernel(float* __restrict__ x, int n, int64_t ld, float c
     }
 }
 
+__global__ void fill_neg_inf_kernel(float* __restrict__ dst, int64_t n) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const float ninf = __int_as_float(0xff800000);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = ninf;
+}
+
+__global__ void scatter_logits_kernel(const float* __restrict__ src, const int32_t* __restrict__ keep,
+                                      int64_t K, int64_t V, float* __restrict__ dst) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = (int) blockIdx.y;
+    const float* s = src + (size_t) r * (size_t) K;
+    float* d = dst + (size_t) r * (size_t) V;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < K; i += (int64_t) gridDim.x * blockDim.x)
+        d[keep[i]] = s[i];
+}
+
 }  // namespace
 
 void attnres_mix(const MixStates& st, const float* queries, int n_q, int rows, float eps, float* out, int64_t out_stride,
@@ -1004,6 +1023,16 @@ void softcap(float* x, int rows, int n, int64_t ld, float cap, void* stream) {
     if (rows <= 0 || n <= 0 || cap <= 0.f) return;
     bk::launch_pdl(softcap_kernel, dim3(256, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, x, n, ld, cap);
     check("softcap");
+}
+
+void scatter_trimmed_logits(const float* src, const int32_t* keep, int rows, int64_t K, int64_t V, float* dst, void* stream) {
+    if (rows <= 0 || K <= 0 || V <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int64_t total = (int64_t) rows * V;
+    const unsigned fill_grid = (unsigned) std::min<int64_t>((total + 255) / 256, 2048);
+    bk::launch_pdl(fill_neg_inf_kernel, dim3(fill_grid), dim3(256), 0, s, dst, total);
+    bk::launch_pdl(scatter_logits_kernel, dim3(256, (unsigned) rows), dim3(256), 0, s, src, keep, K, V, dst);
+    check("scatter_trimmed_logits");
 }
 
 }  // namespace basalt::models::inkling2

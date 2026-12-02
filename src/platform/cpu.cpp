@@ -2,6 +2,7 @@
 #include "basalt/platform/cpu.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -206,8 +207,8 @@ CpuInfo cpu_info() {
     return info;
 }
 
-std::vector<std::vector<int>> cpu_l3_groups() {
-    std::vector<std::vector<int>> groups;
+std::vector<CpuL3Cache> cpu_l3_caches() {
+    std::vector<CpuL3Cache> groups;
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
     if (len == 0) return groups;
@@ -218,11 +219,16 @@ std::vector<std::vector<int>> cpu_l3_groups() {
         const auto* info = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) (buf.data() + off);
         if (info->Relationship == RelationCache && info->Cache.Level == 3 &&
             (info->Cache.Type == CacheUnified || info->Cache.Type == CacheData)) {
-            const GROUP_AFFINITY& a = info->Cache.GroupMask;
-            std::vector<int> g;
-            for (int i = 0; i < 64; ++i)
-                if (a.Mask & ((KAFFINITY) 1 << i)) g.push_back((int) a.Group * 64 + i);
-            if (!g.empty()) groups.push_back(std::move(g));
+            CpuL3Cache g;
+            g.bytes = info->Cache.CacheSize;
+            // The record ends in one or more GROUP_AFFINITY masks, including on SDKs with only GroupMask.
+            constexpr size_t masks = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache) + offsetof(CACHE_RELATIONSHIP, GroupMask);
+            for (size_t at = masks; at + sizeof(GROUP_AFFINITY) <= info->Size; at += sizeof(GROUP_AFFINITY)) {
+                const auto& a = *(const GROUP_AFFINITY*) (buf.data() + off + at);
+                for (int i = 0; i < (int) (8 * sizeof a.Mask); ++i)
+                    if (a.Mask & ((KAFFINITY) 1 << i)) g.cpus.push_back((int) a.Group * 64 + i);
+            }
+            if (!g.cpus.empty()) groups.push_back(std::move(g));
         }
         off += info->Size;
     }
@@ -455,8 +461,8 @@ CpuInfo cpu_info() {
     return info;
 }
 
-std::vector<std::vector<int>> cpu_l3_groups() {
-    std::vector<std::vector<int>> groups;
+std::vector<CpuL3Cache> cpu_l3_caches() {
+    std::vector<CpuL3Cache> groups;
     std::set<std::vector<int>> seen;
     std::vector<char> online, mark;
     if (!read_cpu_list("/sys/devices/system/cpu/online", online)) return groups;
@@ -472,7 +478,16 @@ std::vector<std::vector<int>> cpu_l3_groups() {
             std::vector<int> g;
             for (size_t k = 0; k < mark.size(); ++k)
                 if (mark[k]) g.push_back((int) k);
-            if (seen.insert(g).second) groups.push_back(std::move(g));
+            if (seen.insert(g).second) {
+                uint64_t bytes = 0;
+                char unit = 0;
+                std::ifstream size(dir + "/size");
+                if (!(size >> bytes >> unit)) bytes = 0;
+                else if (unit == 'K') bytes *= 1024;
+                else if (unit == 'M') bytes *= 1024 * 1024;
+                else bytes = 0;
+                groups.push_back({std::move(g), bytes});
+            }
             break;
         }
     }
@@ -490,6 +505,12 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
 int current_cpu() { return sched_getcpu(); }
 
 #endif
+
+std::vector<std::vector<int>> cpu_l3_groups() {
+    std::vector<std::vector<int>> groups;
+    for (auto& g : cpu_l3_caches()) groups.push_back(std::move(g.cpus));
+    return groups;
+}
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #if defined(_WIN32)

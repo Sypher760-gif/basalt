@@ -46,6 +46,11 @@ std::string arm_cpu_name(const std::string& cpuinfo);
 
 /// The logical processors that share each last-level (L3) cache, one group per cache in the OS's order: an AMD CCD, or an
 /// Intel die. Processors are named as above. Empty when the OS does not say.
+struct CpuL3Cache {
+    std::vector<int> cpus;
+    uint64_t bytes = 0;   ///< 0 when the OS reports the sharing group without a capacity
+};
+std::vector<CpuL3Cache> cpu_l3_caches();
 std::vector<std::vector<int>> cpu_l3_groups();
 
 /// Pins `th` to the listed logical processors. False on failure or where the OS does not expose per-set pinning.

@@ -126,7 +126,8 @@ void* DsparkWeights::dev(size_t bytes, bool& ok) {
     return p;
 }
 
-model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DsparkWeights>& out) {
+model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DsparkWeights>& out,
+                          int head_rows, const int32_t* keep_ids) {
     out.reset();
     if (pack.dflash2.present) {
         std::unique_ptr<Dflash2Weights> df2;
@@ -158,7 +159,9 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
 
     auto w = std::make_unique<DsparkWeights>();
     w->geo = d;
-    w->n_vocab = g.n_vocab;
+    const bool trimmed = head_rows > 0 && head_rows < g.n_vocab && keep_ids != nullptr;
+    w->n_vocab = trimmed ? head_rows : g.n_vocab;
+    w->keep_ids = trimmed ? keep_ids : nullptr;
     w->logit_softcap = g.logit_softcap;
     bool ok = true;
     std::string err;
@@ -235,9 +238,9 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
     w->w_f = (uint16_t*) w->dev((size_t) kDsRnn * kE * 2, ok);
     w->fold = nullptr;
     w->fold_b = nullptr;
-    w->fold_bp = (float*) w->dev((size_t) dspark_screen_rows(g.n_vocab) * 4, ok);
-    w->head_sc = w->dev(dspark_screen_bytes(kE, g.n_vocab), ok);
-    w->fold_sc = w->dev(dspark_screen_bytes(kDsRank, g.n_vocab), ok);
+    w->fold_bp = (float*) w->dev((size_t) dspark_screen_rows(w->n_vocab) * 4, ok);
+    w->head_sc = w->dev(dspark_screen_bytes(kE, w->n_vocab), ok);
+    w->fold_sc = w->dev(dspark_screen_bytes(kDsRank, w->n_vocab), ok);
     if (!ok) return fail("out of device memory");
     basalt::log::info("basalt inkling2", "drafter: DSpark, %d layers reading target visits %d, %d, %d, %.2f GiB on the GPU (NVFP4 block products, Q8_0 context projections, the screen's copies), "
                       "%.0f MB of token rows in host memory",
@@ -356,6 +359,11 @@ DsHead DsparkWeights::head_args() const {
     h.fold_bp = fold_bp;
     h.head_sc = head_sc;
     h.head_planes = true;
+    h.head_fp4_scale = head_fp4_scale;
+    h.head_fp4_rows = head_fp4_rows;
+    h.head_tail = head_tail;
+    h.head_hadamard = head_hadamard;
+    h.keep_ids = keep_ids;
     h.fold_sc = fold_sc;
     h.n_vocab = n_vocab;
     h.cap = logit_softcap;
@@ -808,7 +816,7 @@ void DsparkHook::stage(int k, int n, void* stream) {
         void* lq = static_cast<char*>(lat_q_) + (size_t) i * bk::native_q8_1_bytes(kDsRank, 1);
         dspark_markov_step(ctx_h_ + (size_t) i * kDsRnn, ctx_f_, w.rnn_b, w.w_sp, w1_row_, state_ + (i & 1) * kDsRank,
                            state_ + ((i + 1) & 1) * kDsRank, latent_, stream, lq);
-        dspark_combine_h(hd + (size_t) i * kE, latent_, w.out_w, w.out_b, h_eff_q_, stream);
+        dspark_combine_h(hd + (size_t) i * kE, latent_, w.out_w, w.out_b, h_eff_q_, stream, w.head_hadamard);
         if (dump_ && dumped_ < kDumpBlocks) dspark_head_exact(head, h_eff_q_, lq, 0, dump_logits_ + (size_t) i * w.n_vocab, stream);
         dspark_head_pick(head, hq_, lq, approx_, i, head_scr_, prev_, ids_d_, conf_d_, w.w1, w1_row_, stream, h_eff_q_,
                          draw_meta_d_, q_ids_d_ + (size_t) i * kDsQMax, q_p_d_ + (size_t) i * kDsQMax);
@@ -867,7 +875,7 @@ void DsparkHook::stage_tail(int i0, int n_end, void* stream) {
         void* lq = static_cast<char*>(lat_q_) + (size_t) i * bk::native_q8_1_bytes(kDsRank, 1);
         dspark_markov_step(ctx_h_ + (size_t) i * kDsRnn, ctx_f_, w.rnn_b, w.w_sp, w1_row_, state_ + (i & 1) * kDsRank,
                            state_ + ((i + 1) & 1) * kDsRank, latent_, stream, lq);
-        dspark_combine_h(h_ + kE + (size_t) i * kE, latent_, w.out_w, w.out_b, h_eff_q_, stream);
+        dspark_combine_h(h_ + kE + (size_t) i * kE, latent_, w.out_w, w.out_b, h_eff_q_, stream, w.head_hadamard);
         dspark_head_pick(head, hq_, lq, approx_, i, head_scr_, prev_, ids_d_, conf_d_, w.w1, w1_row_, stream, h_eff_q_,
                          draw_meta_d_, q_ids_d_ + (size_t) i * kDsQMax, q_p_d_ + (size_t) i * kDsQMax);
     }
@@ -1491,7 +1499,7 @@ model::Result DsparkBatch::draft(DsparkHook* const* hooks, const int32_t* anchor
                 dspark_markov_step_batch(ctx_h_, ctx_f_ + (size_t) b0 * kDsRnn, w.rnn_b, w.w_sp,
                                          w1_row_ + (size_t) b0 * kDsRank, state_ + (size_t) b0 * 2 * kDsRank,
                                          i, sub_nmax, cb, lat_step, st, lq_step);
-                dspark_combine_h_batch(hd_, lat_step, w.out_w, w.out_b, i, sub_nmax, cb, h_eff_q_, st);
+                dspark_combine_h_batch(hd_, lat_step, w.out_w, w.out_b, i, sub_nmax, cb, h_eff_q_, st, w.head_hadamard);
                 dspark_head_pick_batch(head, hq_, lq_step, approx_, i, sub_nmax, cb, lat_cols_, head_scr_, head_scr_stride_, prev_ + b0,
                                        ids_d_ + (size_t) b0 * kDsBlock, conf_d_ + (size_t) b0 * kDsBlock, w.w1,
                                        w1_row_ + (size_t) b0 * kDsRank, st, h_eff_q_);
